@@ -36,3 +36,7 @@ CONFIG_GDB_SCRIPTS=y
 # Lets the agent see "lock held / atomic context" via preempt_count.
 # With PREEMPT_NONE alone, spin_lock() does not touch the count.
 CONFIG_DEBUG_ATOMIC_SLEEP=y
+# M2: the guest publishes its VMCOREINFO note to QEMU (fw_cfg), so
+# `dump-guest-memory` produces a core that drgn can open.
+CONFIG_PROC_KCORE=y
+CONFIG_FW_CFG_SYSFS=y

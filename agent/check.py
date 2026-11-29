@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""M1 acceptance: run the surgeon on every trigger and check each report."""
+"""M1 + M2 acceptance: run the surgeon on every trigger and check each report."""
 import json
 import sys
 import tempfile
@@ -41,6 +41,20 @@ with tempfile.TemporaryDirectory() as tmp:
             errs.append(f"fault_address {rep['fault_address']}")
         if "message" in exp and rep["message"] != exp["message"]:
             errs.append(f"message {rep['message']}")
+        if "func" in exp:  # M2: dump + drgn evidence
+            d = rep.get("drgn") or {}
+            bt = d.get("backtrace") or ["<none>"]
+            if not bt[0].startswith(exp["func"] + " "):
+                errs.append(f"drgn frame0 {bt[0]}")
+            if any(f.startswith("0x") for f in bt):
+                errs.append("backtrace has unresolved frames")
+            locks = {l["name"]: l["locked"] for l in d.get("module_locks", [])}
+            if locks.get("crash_lock") != (trig == "danger"):
+                errs.append(f"crash_lock state {locks.get('crash_lock')}")
+            if not (d.get("dmesg_tail") or [""])[-1].endswith(f"crash_mod: trigger {trig}"):
+                errs.append("dump dmesg does not end at the trigger")
+            if Path(rep["dump"].get("path", "/nonexistent")).exists():
+                errs.append("dump not cleaned up")
         if any("SURVIVED" in l for l in rep["serial_tail"]):
             errs.append("guest claims SURVIVED but M1 never patches")
         print(("PASS " if not errs else "FAIL ") + trig + ("" if not errs else ": " + "; ".join(errs)))

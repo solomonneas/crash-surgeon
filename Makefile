@@ -1,4 +1,4 @@
-.PHONY: all fetch kernel initramfs smoke gdb-smoke report m1 run clean
+.PHONY: all fetch kernel initramfs smoke gdb-smoke report check run clean
 all: kernel initramfs
 fetch:
 	scripts/fetch-kernel.sh
@@ -16,8 +16,8 @@ T ?= pf
 	touch $@
 report: .venv/.stamp
 	.venv/bin/python agent/surgeon.py --trigger $(T)
-m1: .venv/.stamp
-	.venv/bin/python agent/m1_check.py
+check: .venv/.stamp
+	.venv/bin/python agent/check.py
 run:
 	scripts/run-qemu.sh
 clean:

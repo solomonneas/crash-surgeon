@@ -16,7 +16,18 @@ art: [docs/design.md](docs/design.md).
   code via `lx-symbols`, reads `preempt_count`, scans the stack, and writes a
   Markdown + JSON report under `build/reports/`. Verdicts are advisory: M1
   never writes to the guest.
-- **Next, M2:** QMP snapshot + `dump-guest-memory` + drgn in the report.
+- **M2 done:** while the vCPUs are still halted at the breakpoint, the agent
+  writes a full ELF memory dump over QMP (`dump-guest-memory`, 528 MiB in about
+  0.2 s), opens it with drgn, and adds the exact faulting-context backtrace
+  (unwound from `pt_regs`), the held/free state of every spinlock in the
+  faulting module, task states, and the kernel log as it was *before* Linux
+  printed the oops. A held lock is a second, independent `HALT_FOR_DUMP` signal.
+  Dumps are deleted after analysis unless `--keep-dump`.
+- **Next, M3:** apply the suggested patch, emulate the `iret` from the saved
+  `pt_regs`, and resume.
+
+A full-VM rollback snapshot (`savevm`) needs a writable disk image, and the guest
+runs from an initramfs only, so M2 keeps the forensic dump and leaves rollback to M3.
 
 ## Quick start
 
@@ -28,7 +39,7 @@ make all          # fetch + checksum kernel, build bzImage/vmlinux, module, init
 make smoke        # boot once per trigger, assert the expected oops
 make gdb-smoke    # stop in page_fault_oops / die and print the faulting instruction
 make report T=pf # M1 agent on one trigger, prints the report path
-make m1           # M1 acceptance: all five triggers, asserts each report
+make check        # M1+M2 acceptance: all five triggers, asserts each report
 make run          # interactive shell; try: sh -c 'echo pf > /proc/crash'
 ```
 
@@ -62,7 +73,20 @@ Otherwise `PATCH_CANDIDATE` with a suggested patch: NOP a faulting store,
 `div` -> `xor eax,eax`, `ud2` -> NOPs. Non-kernel-mode faults are
 `PASS_TO_LINUX`.
 
+M2 adds one more: a spinlock among the faulting module's globals that drgn
+reads as held in the dump.
+
 The kernel config turns on `DEBUG_ATOMIC_SLEEP` because it selects
 `PREEMPT_COUNT`. Without it, under `PREEMPT_NONE`, `spin_lock()` does not touch
 `preempt_count` and the `danger` trigger looks safe to patch. On x86 the top
 bit of `__preempt_count` is an inverted need-resched flag and is masked off.
+
+## Memory dumps for drgn
+
+`dump-guest-memory` only produces a core that drgn can open if it carries the
+guest's VMCOREINFO note. That takes three pieces: `-device vmcoreinfo` on the
+QEMU command line, `CONFIG_FW_CFG_SYSFS` in the guest (its fw_cfg driver hands
+the note's address to QEMU), and `CONFIG_PROC_KCORE` (which selects
+`VMCORE_INFO`). QEMU refuses to overwrite an existing dump file with a
+"Permission denied" error, so the agent deletes any stale file at the target
+path first.

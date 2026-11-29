@@ -13,6 +13,7 @@ args=(
   -kernel "$root/build/kernel/arch/x86/boot/bzImage"
   -initrd "$root/build/initramfs.cpio.gz"
   -append "console=ttyS0 nokaslr panic=-1 quiet loglevel=7 ${CMDLINE_EXTRA:-}"
+  -device vmcoreinfo
   -nographic -no-reboot
   -gdb "tcp:127.0.0.1:$gdb_port"
   -qmp "unix:$qmp,server=on,wait=off"

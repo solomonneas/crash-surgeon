@@ -10,6 +10,10 @@ fatal paths, lets it run, and when one fires it collects evidence:
   * context flags: preempt_count, IRQ/softirq/NMI bits, interrupt flag, CPL
   * a heuristic scan of the faulting stack for return addresses
 
+M2 adds a full guest memory dump over QMP while the vCPUs are still stopped,
+then opens it with drgn for a real backtrace of the faulting context, held
+spinlocks in the faulting module, task states and the kernel log.
+
 It then applies deterministic triage rules and writes a Markdown report plus a
 JSON sidecar. M1 never modifies the guest: the verdict is advisory, and the
 guest is resumed so Linux's own oops lands in the serial log for comparison.
@@ -34,12 +38,19 @@ from pathlib import Path
 
 from capstone import CS_ARCH_X86, CS_MODE_64, Cs
 from capstone.x86 import X86_OP_MEM, X86_OP_REG
+import drgn
+from drgn import Object
+from drgn.helpers.linux.module import address_to_module, module_address_regions
+from drgn.helpers.linux.pid import for_each_task
+from drgn.helpers.linux.printk import get_dmesg
 from pygdbmi.gdbcontroller import GdbController
+from qemu.qmp.legacy import QEMUMonitorProtocol
 
 ROOT = Path(__file__).resolve().parent.parent
 VMLINUX = ROOT / "build/kernel/vmlinux"
 GDB_HELPERS = ROOT / "build/kernel/vmlinux-gdb.py"
 MODULE_DIR = ROOT / "guest/crash_mod"
+DUMP_DIR = ROOT / "build/dumps"
 REPORT_DIR = ROOT / "build/reports"
 
 # Fatal paths and which argument register holds struct pt_regs *.
@@ -148,6 +159,8 @@ class Report:
     verdict: str | None = None
     reasons: list = field(default_factory=list)
     suggested_patch: str | None = None
+    dump: dict = field(default_factory=dict)
+    drgn: dict = field(default_factory=dict)
     serial_tail: list = field(default_factory=list)
     timings: dict = field(default_factory=dict)
 
@@ -220,6 +233,9 @@ def triage(rep: Report, first) -> None:
         halt.append("interrupts were disabled at the fault")
     if not ctx.get("in_module"):
         halt.append("fault is in core kernel text, out of scope for patching")
+    for lock in rep.drgn.get("module_locks", []):
+        if lock["locked"]:
+            halt.append(f"drgn: spinlock {lock['name']} is held")
     if first is None:
         halt.append("instruction did not decode")
     if halt:
@@ -257,9 +273,10 @@ def collect(gdb: Gdb, rep: Report, stop: dict):
     if reg_expr is None:
         rep.reasons.append("panic hook: no pt_regs available")
         rep.verdict = "HALT_FOR_DUMP"
-        return
+        return None, None
 
-    gdb.cli(f"set $r = (struct pt_regs *){reg_expr}")
+    regs_addr = gdb.eval_int(reg_expr)
+    gdb.cli(f"set $r = (struct pt_regs *){regs_addr:#x}")
     regs = {f: gdb.eval_int(f"$r->{f}") for f in PT_REGS_FIELDS}
     rep.regs = {k: f"{v:#x}" for k, v in regs.items()}
     ip = regs["ip"]
@@ -300,7 +317,97 @@ def collect(gdb: Gdb, rep: Report, stop: dict):
             if sym and not sym.startswith("No symbol"):
                 rep.stack_scan.append(f"sp+{off:#04x}: {word:#x} {sym.split(' in section')[0]}")
 
-    triage(rep, first)
+    return first, regs_addr
+
+
+def short_path(path: str) -> str:
+    for marker in ("/third_party/", "/guest/"):
+        if marker in path:
+            return path.split(marker, 1)[1]
+    return path
+
+
+def dump_guest(rep: Report, qmp_path: str, dest: Path) -> bool:
+    """Write guest RAM plus per-CPU register notes to an ELF core over QMP."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.exists():
+        dest.unlink()  # QEMU refuses to overwrite an existing file
+    t = time.monotonic()
+    mon = QEMUMonitorProtocol(qmp_path)
+    try:
+        mon.connect()
+        status = mon.cmd("query-status")
+        mon.cmd("dump-guest-memory", paging=False, protocol=f"file:{dest}")
+    except Exception as e:  # report, do not abort triage
+        rep.reasons.append(f"memory dump failed: {e}")
+        return False
+    finally:
+        mon.close()
+    rep.dump = {"path": str(dest), "size_mib": dest.stat().st_size // 2**20,
+                "seconds": round(time.monotonic() - t, 2), "vm_status": status.get("status")}
+    return True
+
+
+def lock_state(obj: Object) -> bool | None:
+    """True if a spinlock_t / raw_spinlock_t is held (x86 qspinlock: any bit set)."""
+    name = obj.type_.type_name()
+    if name.endswith("raw_spinlock_t"):
+        return obj.raw_lock.val.counter.value_() != 0
+    if name.endswith("spinlock_t"):
+        return obj.rlock.raw_lock.val.counter.value_() != 0
+    return None
+
+
+def analyze_dump(rep: Report, dump: Path, regs_addr: int, ip: int) -> None:
+    prog = drgn.Program()
+    prog.set_core_dump(str(dump))
+    prog.load_debug_info([str(VMLINUX), *map(str, MODULE_DIR.glob("*.ko"))])
+    out: dict = {}
+
+    frames = []
+    for frame in prog.stack_trace(Object(prog, "struct pt_regs *", value=regs_addr)):
+        if frame.pc < 0xFFFF800000000000:  # unwound past the syscall entry into user space
+            break
+        try:
+            file, line, _ = frame.source()
+            where = f"{short_path(file)}:{line}"
+        except LookupError:
+            where = f"{frame.pc:#x}"
+        frames.append(f"{frame.name} ({where})")
+    out["backtrace"] = frames
+
+    # Spinlocks among the globals of whichever module contains the fault.
+    locks = []
+    mod = address_to_module(prog, ip) if ip >= MODULES_START else None
+    if mod:
+        regions = module_address_regions(mod)
+        for sym in prog.symbols():
+            if sym.kind != drgn.SymbolKind.OBJECT or \
+                    not any(start <= sym.address < start + size for start, size in regions):
+                continue
+            try:
+                obj = prog.object(sym.name)
+                held = lock_state(obj)
+            except (LookupError, AttributeError, drgn.FaultError):
+                continue
+            if held is not None:
+                locks.append({"name": sym.name, "type": obj.type_.type_name(), "locked": held})
+        out["module_of_fault"] = mod.name.string_().decode()
+    out["module_locks"] = locks
+
+    states = {}
+    blocked = []
+    for task in for_each_task(prog):
+        st = task.__state.value_()
+        # TASK_UNINTERRUPTIBLE (0x2) without TASK_NOLOAD (0x400) is a real D state.
+        key = "running" if st == 0 else ("D" if st & 0x2 and not st & 0x400 else "sleeping")
+        states[key] = states.get(key, 0) + 1
+        if key == "D":
+            blocked.append(f"{task.pid.value_()} {task.comm.string_().decode()}")
+    out["task_states"] = states
+    out["blocked_tasks"] = blocked
+    out["dmesg_tail"] = get_dmesg(prog).decode(errors="replace").splitlines()[-6:]
+    rep.drgn = out
 
 
 def render(rep: Report) -> str:
@@ -334,6 +441,22 @@ def render(rep: Report) -> str:
     if rep.stack_scan:
         L += ["", "## Stack scan (heuristic, like the `?` lines in an oops)", "", "```",
               *rep.stack_scan, "```"]
+    if rep.drgn:
+        d = rep.drgn
+        L += ["", "## Faulting-context backtrace (drgn, from pt_regs)", "", "```",
+              *[f"#{i:<2} {f}" for i, f in enumerate(d.get("backtrace", []))], "```"]
+        if d.get("module_locks") is not None:
+            L += ["", f"## Spinlocks in `{d.get('module_of_fault', '?')}`", ""]
+            L += [f"- `{l['name']}` ({l['type']}): **{'HELD' if l['locked'] else 'free'}**"
+                  for l in d["module_locks"]] or ["- none found"]
+        L += ["", "## Tasks", "", f"- States: {d.get('task_states')}",
+              f"- Uninterruptible (D state, often benign kworkers): "
+              f"{', '.join(d.get('blocked_tasks') or []) or 'none'}"]
+        L += ["", "## Kernel log at the fault (from the dump)", "", "```", *d.get("dmesg_tail", []), "```"]
+    if rep.dump:
+        L += ["", f"Memory dump: `{rep.dump['path']}` ({rep.dump['size_mib']} MiB in "
+              f"{rep.dump['seconds']}s, VM status `{rep.dump['vm_status']}`)"
+              + ("" if Path(rep.dump["path"]).exists() else ", deleted after analysis")]
     if rep.serial_tail:
         L += ["", "## What Linux printed after resume", "", "```", *rep.serial_tail, "```"]
     L += ["", "## Timings", ""] + [f"- {k}: {v:.2f}s" for k, v in rep.timings.items()]
@@ -345,6 +468,8 @@ def main(argv=None) -> int:
     ap.add_argument("--trigger", required=True, help="pf, de, ud, extable or danger")
     ap.add_argument("--timeout", type=float, default=60)
     ap.add_argument("--out", type=Path, default=REPORT_DIR)
+    ap.add_argument("--no-dump", action="store_true", help="skip the QMP dump and drgn (M1 behaviour)")
+    ap.add_argument("--keep-dump", action="store_true", help="keep the vmcore (about guest RAM size)")
     args = ap.parse_args(argv)
 
     args.out.mkdir(parents=True, exist_ok=True)
@@ -352,8 +477,9 @@ def main(argv=None) -> int:
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     serial_log = ROOT / f"build/logs/surgeon-{args.trigger}-{stamp}.serial.log"
     port = free_port()
-    env = dict(os.environ, GDB_PORT=str(port), PAUSED="1",
-               QMP_SOCK=str(ROOT / f"build/qmp-surgeon-{port}.sock"),
+    qmp_sock = ROOT / f"build/qmp-surgeon-{port}.sock"
+    dump_path = DUMP_DIR / f"{stamp}-{args.trigger}.vmcore"
+    env = dict(os.environ, GDB_PORT=str(port), PAUSED="1", QMP_SOCK=str(qmp_sock),
                CMDLINE_EXTRA=f"cs.test={args.trigger}")
     rep = Report(trigger=args.trigger)
     t0 = time.monotonic()
@@ -374,9 +500,20 @@ def main(argv=None) -> int:
             rep.reasons.append("guest finished without reaching a fatal path")
         else:
             t1 = time.monotonic()
-            collect(gdb, rep, stop)
-            rep.timings["triage"] = time.monotonic() - t1
-            # M1 is observe-only: drop breakpoints and let Linux handle its own oops.
+            first, regs_addr = collect(gdb, rep, stop)
+            rep.timings["gdb_evidence"] = time.monotonic() - t1
+            if regs_addr is not None:
+                # The vCPUs are still halted by the stub, so the dump is the
+                # exact machine state at the fault, before Linux reacts.
+                if not args.no_dump and dump_guest(rep, str(qmp_sock), dump_path):
+                    t2 = time.monotonic()
+                    try:
+                        analyze_dump(rep, dump_path, regs_addr, int(rep.regs["ip"], 16))
+                    except Exception as e:
+                        rep.reasons.append(f"drgn analysis failed: {e}")
+                    rep.timings["dump_and_drgn"] = time.monotonic() - t2
+                triage(rep, first)
+            # Observe-only: drop breakpoints and let Linux handle its own oops.
             gdb.cli("delete")
             gdb.cli("detach")
     finally:
@@ -387,6 +524,9 @@ def main(argv=None) -> int:
         except subprocess.TimeoutExpired:
             qemu.kill()
             qemu.wait()
+        qmp_sock.unlink(missing_ok=True)
+        if not args.keep_dump:
+            dump_path.unlink(missing_ok=True)
 
     serial = serial_log.read_text(errors="replace").splitlines()
     seen = set()
