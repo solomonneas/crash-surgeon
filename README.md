@@ -5,6 +5,8 @@ Catch a fatal Linux kernel fault from outside the guest, explain it, and
 "Ring -1 Kernel Surgeon" in [alesha-pro/llm.asm](https://github.com/alesha-pro/llm.asm),
 rebuilt on QEMU/KVM + GDB stub so it runs on Intel hosts. Design and prior
 art: [docs/design.md](docs/design.md).
+Diagrams (open in a browser): [overview](docs/visuals/overview.html) and
+[decisions and surgery](docs/visuals/decisions-and-surgery.html).
 
 ## Status
 

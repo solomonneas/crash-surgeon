@@ -1,0 +1,191 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>crash-surgeon decisions</title>
+<style>
+/* standalone theme: T3 Code supplies these variables when rendered inline */
+:root{--background:#0b0b0c;--foreground:#e7e7e9;--muted-foreground:#9a9aa3;--card:#151518;--secondary:#1d1d22;--border:#2c2c33;--chart-1:#4f8df7;--chart-4:#a77bf3;--success:#2fbf71;--warning:#e0a325;--destructive:#ef5050;--font-sans:system-ui,-apple-system,"Segoe UI",sans-serif;--font-mono:ui-monospace,"JetBrains Mono",Menlo,monospace;--radius:8px}
+@media (prefers-color-scheme: light){:root{--background:#ffffff;--foreground:#18181b;--muted-foreground:#5f5f69;--card:#f6f6f8;--secondary:#ececf0;--border:#d9d9e0;--chart-1:#2563eb;--chart-4:#7c3aed;--success:#15803d;--warning:#b45309;--destructive:#dc2626}}
+html{background:var(--background);color:var(--foreground);font-family:var(--font-sans)}
+body{max-width:760px;margin:0 auto!important;padding:16px}
+
+  body { margin: 0; }
+  h2 { font-size: 15px; margin: 22px 0 4px; }
+  h2:first-child { margin-top: 4px; }
+  p.sub { margin: 0 0 10px; color: var(--muted-foreground); font-size: 12.5px; line-height: 1.45; }
+  svg { display: block; width: 100%; height: auto; }
+  svg text { font-family: var(--font-sans); fill: var(--foreground); }
+  svg .mono { font-family: var(--font-mono); }
+  svg .muted { fill: var(--muted-foreground); }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { font-size: 11px; color: var(--muted-foreground); font-weight: 600; text-transform: uppercase; letter-spacing: .04em; }
+  td code, .mono { font-family: var(--font-mono); font-size: 11.5px; }
+  .v { font: 700 10.5px var(--font-mono); padding: 2px 7px; border-radius: 999px; white-space: nowrap; }
+  .v.patch { background: color-mix(in srgb, var(--success) 20%, transparent); color: var(--success); }
+  .v.halt { background: color-mix(in srgb, var(--destructive) 20%, transparent); color: var(--destructive); }
+  .v.none { background: var(--secondary); color: var(--muted-foreground); }
+  .wrap { overflow-x: auto; }
+  .cap { font-size: 11.5px; color: var(--muted-foreground); margin-top: 6px; line-height: 1.4; }
+  .bytes { display: grid; grid-template-columns: 52px 1fr 18px 1fr; gap: 6px 8px; align-items: center; font-size: 12px; margin-top: 8px; }
+  .bytes .lab { font: 700 12px var(--font-mono); }
+  .b { font: 12px var(--font-mono); padding: 5px 8px; border-radius: 6px; }
+  .b.old { background: color-mix(in srgb, var(--destructive) 14%, transparent); border: 1px solid color-mix(in srgb, var(--destructive) 45%, transparent); }
+  .b.new { background: color-mix(in srgb, var(--success) 14%, transparent); border: 1px solid color-mix(in srgb, var(--success) 45%, transparent); }
+  .b small { display: block; color: var(--muted-foreground); font-family: var(--font-sans); font-size: 10.5px; margin-top: 2px; }
+  .arrow { text-align: center; color: var(--muted-foreground); }
+  .road { display: grid; grid-template-columns: repeat(6, 1fr); gap: 6px; }
+  @media (max-width: 560px) { .road { grid-template-columns: repeat(2, 1fr); } }
+  .m { border: 1px solid var(--border); border-radius: 8px; padding: 8px; font-size: 11px; line-height: 1.35; background: var(--card); }
+  .m b { display: block; font: 700 12px var(--font-mono); margin-bottom: 3px; }
+  .m.done { border-color: color-mix(in srgb, var(--success) 55%, transparent); }
+  .m.next { border-color: var(--warning); background: color-mix(in srgb, var(--warning) 10%, var(--card)); }
+  .stretch { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .stretch span { font-size: 11px; border: 1px dashed var(--border); border-radius: 999px; padding: 3px 9px; color: var(--muted-foreground); }
+</style></head>
+<body>
+
+<h2>3 · How it decides (rules today, a model in M4)</h2>
+<p class="sub">A crash has to clear every gate to become a patch candidate. Any "no" freezes the guest for a human. The checks are cheap facts read from the frozen machine, so the model in M4 only ever gets to choose among options that already passed these gates.</p>
+
+<svg viewBox="0 0 700 470" role="img" aria-label="triage decision gates">
+  <defs><marker id="k" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L8 4L0 8z" style="fill:var(--muted-foreground)"/></marker></defs>
+  <g font-size="11.5">
+    <!-- start -->
+    <rect x="200" y="6" width="220" height="30" rx="15" style="fill:var(--secondary);stroke:var(--border)"/>
+    <text x="310" y="25" text-anchor="middle" font-weight="700">fatal fault caught</text>
+
+    <!-- gates -->
+    <g>
+      <rect x="170" y="56" width="280" height="44" rx="7" style="fill:var(--card);stroke:var(--border)"/>
+      <text x="310" y="74" text-anchor="middle" font-weight="600">1 · Was the CPU in kernel mode?</text>
+      <text x="310" y="90" text-anchor="middle" font-size="10" class="mono muted">pt_regs.cs == 0x10</text>
+    </g>
+    <g>
+      <rect x="170" y="126" width="280" height="44" rx="7" style="fill:var(--card);stroke:var(--border)"/>
+      <text x="310" y="144" text-anchor="middle" font-weight="600">2 · Plain task context?</text>
+      <text x="310" y="160" text-anchor="middle" font-size="10" class="mono muted">preempt_count 0 · no IRQ ctx · IF on</text>
+    </g>
+    <g>
+      <rect x="170" y="196" width="280" height="44" rx="7" style="fill:var(--card);stroke:var(--border)"/>
+      <text x="310" y="214" text-anchor="middle" font-weight="600">3 · Module's spinlocks all free?</text>
+      <text x="310" y="230" text-anchor="middle" font-size="10" class="mono muted">drgn reads each lock in the dump</text>
+    </g>
+    <g>
+      <rect x="170" y="266" width="280" height="44" rx="7" style="fill:var(--card);stroke:var(--border)"/>
+      <text x="310" y="284" text-anchor="middle" font-weight="600">4 · Fault in module code, not core kernel?</text>
+      <text x="310" y="300" text-anchor="middle" font-size="10" class="mono muted">ip ≥ 0xffffffffa0000000</text>
+    </g>
+    <g>
+      <rect x="170" y="336" width="280" height="44" rx="7" style="fill:var(--card);stroke:var(--border)"/>
+      <text x="310" y="354" text-anchor="middle" font-weight="600">5 · Known safe rewrite for this instruction?</text>
+      <text x="310" y="370" text-anchor="middle" font-size="10" class="mono muted">store · div · ud2</text>
+    </g>
+    <rect x="215" y="410" width="190" height="34" rx="17" style="fill:color-mix(in srgb,var(--success) 20%,transparent);stroke:var(--success)"/>
+    <text x="310" y="432" text-anchor="middle" font-weight="700" class="mono">PATCH_CANDIDATE</text>
+
+    <!-- down arrows (yes) -->
+    <g style="stroke:var(--muted-foreground);stroke-width:1.4">
+      <path d="M310 36 V54" marker-end="url(#k)"/><path d="M310 100 V124" marker-end="url(#k)"/>
+      <path d="M310 170 V194" marker-end="url(#k)"/><path d="M310 240 V264" marker-end="url(#k)"/>
+      <path d="M310 310 V334" marker-end="url(#k)"/><path d="M310 380 V408" marker-end="url(#k)"/>
+    </g>
+    <g font-size="10" class="muted"><text x="316" y="117">yes</text><text x="316" y="187">yes</text><text x="316" y="257">yes</text><text x="316" y="327">yes</text><text x="316" y="398">yes</text></g>
+
+    <!-- left: pass to linux -->
+    <path d="M170 78 H70 V96" style="stroke:var(--muted-foreground);stroke-width:1.4;fill:none" marker-end="url(#k)"/>
+    <text x="120" y="72" text-anchor="middle" font-size="10" class="muted">no</text>
+    <rect x="6" y="98" width="128" height="30" rx="15" style="fill:var(--secondary);stroke:var(--border)"/>
+    <text x="70" y="117" text-anchor="middle" font-size="10.5" font-weight="700" class="mono">PASS_TO_LINUX</text>
+
+    <!-- right: halt rail -->
+    <g style="stroke:var(--destructive);stroke-width:1.4;fill:none;opacity:.85">
+      <path d="M450 148 H560"/><path d="M450 218 H560"/><path d="M450 288 H560"/><path d="M450 358 H560"/>
+      <path d="M560 148 V392" marker-end="url(#k)"/>
+    </g>
+    <g font-size="10" class="muted"><text x="470" y="142">no</text><text x="470" y="212">no</text><text x="470" y="282">no</text><text x="470" y="352">no</text></g>
+    <rect x="490" y="394" width="140" height="34" rx="17" style="fill:color-mix(in srgb,var(--destructive) 18%,transparent);stroke:var(--destructive)"/>
+    <text x="560" y="416" text-anchor="middle" font-weight="700" class="mono" font-size="11">HALT_FOR_DUMP</text>
+
+    <!-- danger callout -->
+    <circle cx="530" cy="148" r="9" style="fill:var(--destructive)"/><text x="530" y="152" text-anchor="middle" font-size="9" font-weight="700" style="fill:var(--background)">!</text>
+    <circle cx="530" cy="218" r="9" style="fill:var(--destructive)"/><text x="530" y="222" text-anchor="middle" font-size="9" font-weight="700" style="fill:var(--background)">!</text>
+    <text x="575" y="176" font-size="10" class="muted">danger fails</text>
+    <text x="575" y="190" font-size="10" class="muted">gate 2 AND 3:</text>
+    <text x="575" y="204" font-size="10" class="mono muted">preempt=1</text>
+    <text x="575" y="218" font-size="10" class="mono muted">crash_lock HELD</text>
+  </g>
+</svg>
+
+<h2>4 · What it found on the five triggers (<code>make check</code>, 10/10 pass)</h2>
+<div class="wrap">
+<table>
+  <tr><th>Trigger</th><th>Where</th><th>Instruction</th><th>Key evidence</th><th>Verdict</th><th>Patch mode</th></tr>
+  <tr><td><code>pf</code></td><td><code>crash_pf+14</code><br><span class="mono" style="color:var(--muted-foreground)">crash_mod.c:29</span></td><td><code>c7 00 ef be ad de</code><br>mov [rax], 0xdeadbeef</td><td>writes 0x0 via rax=0, task context</td><td><span class="v patch">PATCH_CANDIDATE</span></td><td><span class="v patch">SURVIVED</span></td></tr>
+  <tr><td><code>de</code></td><td><code>crash_de</code></td><td><code>f7 f1</code><br>div ecx</td><td>divide error, ecx=0</td><td><span class="v patch">PATCH_CANDIDATE</span></td><td><span class="v patch">SURVIVED</span></td></tr>
+  <tr><td><code>ud</code></td><td><code>crash_ud+0</code></td><td><code>0f 0b</code><br>ud2</td><td>invalid opcode, no BUG() table entry</td><td><span class="v patch">PATCH_CANDIDATE</span></td><td><span class="v patch">SURVIVED</span></td></tr>
+  <tr><td><code>danger</code></td><td><code>crash_danger+19</code><br><span class="mono" style="color:var(--muted-foreground)">crash_mod.c:57</span></td><td>mov [rax], 0xbadc0de</td><td>preempt_count=1 · crash_lock HELD</td><td><span class="v halt">HALT_FOR_DUMP</span></td><td><span class="v halt">HALTED</span></td></tr>
+  <tr><td><code>extable</code></td><td>never reached a hook</td><td>get_user(0x10)</td><td>kernel's exception table fixed it, rc=-14</td><td><span class="v none">NO_FATAL_FAULT</span></td><td><span class="v none">no action</span></td></tr>
+</table>
+</div>
+
+<h2>5 · How the M3 surgery works (verified)</h2>
+<p class="sub">When the CPU faulted, the kernel saved every register into a <code>pt_regs</code> block on its stack, and that block is exactly what M1 already reads. Surgery is three moves while the guest stays frozen: rewrite the bad bytes, copy the saved registers back into the vCPU (a hand-made <code>iret</code>), and let it run. The CPU lands back in <code>crash_pf</code> as if the fault never happened.</p>
+
+<svg viewBox="0 0 700 250" role="img" aria-label="register restore">
+  <defs><marker id="g" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L8 4L0 8z" style="fill:var(--chart-1)"/></marker></defs>
+  <text x="120" y="16" text-anchor="middle" font-size="12" font-weight="700">guest kernel stack</text>
+  <text x="120" y="31" text-anchor="middle" font-size="10" class="mono muted">pt_regs @ 0xffffc90000183d88</text>
+  <g font-size="11" class="mono">
+    <rect x="30" y="40" width="180" height="192" rx="7" style="fill:var(--card);stroke:var(--border)"/>
+    <text x="44" y="62">r15 … ax</text><text x="196" y="62" text-anchor="end" class="muted">15 GPRs</text>
+    <line x1="30" y1="72" x2="210" y2="72" style="stroke:var(--border)"/>
+    <text x="44" y="94">ip</text><text x="196" y="94" text-anchor="end" class="muted">…a000000e</text>
+    <text x="44" y="118">cs</text><text x="196" y="118" text-anchor="end" class="muted">0x10</text>
+    <text x="44" y="142">flags</text><text x="196" y="142" text-anchor="end" class="muted">0x10246</text>
+    <text x="44" y="166">sp</text><text x="196" y="166" text-anchor="end" class="muted">…183e38</text>
+    <text x="44" y="190">ss</text><text x="196" y="190" text-anchor="end" class="muted">0x18</text>
+    <text x="120" y="220" text-anchor="middle" font-size="10" class="muted" style="font-family:var(--font-sans)">saved by the CPU + entry code</text>
+  </g>
+  <g font-size="11" class="mono">
+    <rect x="470" y="40" width="200" height="192" rx="7" style="fill:color-mix(in srgb,var(--chart-1) 14%,transparent);stroke:var(--chart-1)"/>
+    <text x="570" y="16" text-anchor="middle" font-size="12" font-weight="700" style="font-family:var(--font-sans)">vCPU registers</text>
+    <text x="570" y="31" text-anchor="middle" font-size="10" class="muted">set through the gdb stub</text>
+    <text x="484" y="62">rax … r15</text>
+    <line x1="470" y1="72" x2="670" y2="72" style="stroke:var(--chart-1);opacity:.4"/>
+    <text x="484" y="94">rip</text><text x="484" y="118">cs</text><text x="484" y="142">eflags</text><text x="484" y="166">rsp</text><text x="484" y="190">ss</text>
+    <text x="570" y="220" text-anchor="middle" font-size="10" class="muted" style="font-family:var(--font-sans)">currently inside page_fault_oops</text>
+  </g>
+  <g style="stroke:var(--chart-1);stroke-width:1.6">
+    <path d="M210 58 H466" marker-end="url(#g)"/><path d="M210 90 H466" marker-end="url(#g)"/>
+    <path d="M210 114 H466" marker-end="url(#g)"/><path d="M210 138 H466" marker-end="url(#g)"/>
+    <path d="M210 162 H466" marker-end="url(#g)"/><path d="M210 186 H466" marker-end="url(#g)"/>
+  </g>
+  <rect x="268" y="196" width="146" height="40" rx="7" style="fill:var(--background);stroke:var(--border)"/>
+  <text x="341" y="213" text-anchor="middle" font-size="11" font-weight="700">emulated iret</text>
+  <text x="341" y="228" text-anchor="middle" font-size="10" class="muted">CPL 0 → CPL 0, same stack</text>
+</svg>
+
+<div class="bytes">
+  <div class="lab">pf</div><div class="b old">c7 00 ef be ad de<small>mov [rax], 0xdeadbeef</small></div><div class="arrow">→</div><div class="b new">90 90 90 90 90 90<small>6 NOPs: the store is skipped</small></div>
+  <div class="lab">de</div><div class="b old">f7 f1<small>div ecx (ecx = 0)</small></div><div class="arrow">→</div><div class="b new">31 c0<small>xor eax,eax: quotient = 0</small></div>
+  <div class="lab">ud</div><div class="b old">0f 0b<small>ud2</small></div><div class="arrow">→</div><div class="b new">90 90<small>2 NOPs</small></div>
+</div>
+<p class="cap">Verified: all three print <code>SURVIVED</code>, the shell exits 0, the same function then runs a second time through the patched bytes with no fault and no agent, and a health check passes. <code>danger</code> is frozen and its dump kept, never resumed. Honest caveat: a skipped store means that write never happened. Fine for a test module, dangerous in real code, so live patching stays behind a flag and triage-only stays the default.</p>
+
+<h2>6 · Roadmap</h2>
+<div class="road">
+  <div class="m done"><b>M0 ✓</b>debug kernel, crash module, QEMU + smoke tests</div>
+  <div class="m done"><b>M1 ✓</b>gdb agent: regs, decode, symbols, rules, report</div>
+  <div class="m done"><b>M2 ✓</b>QMP memory dump + drgn evidence</div>
+  <div class="m done"><b>M3 ✓</b>patch bytes, restore regs, resume, SURVIVED</div>
+  <div class="m next"><b>M4</b>model picks the action, validator, eval set</div>
+  <div class="m"><b>M5</b>triage-only on a real Proxmox VM on Hogwarts</div>
+</div>
+<div class="stretch">
+  <span>TempleOS / ZealOS guest: a safety net for an OS with none</span>
+  <span>real Ring -1 on Intel VT-x</span>
+  <span>reports into Wazuh / TheHive</span>
+</div>
+
+</body></html>

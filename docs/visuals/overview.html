@@ -1,0 +1,172 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>crash-surgeon overview</title>
+<style>
+/* standalone theme: T3 Code supplies these variables when rendered inline */
+:root{--background:#0b0b0c;--foreground:#e7e7e9;--muted-foreground:#9a9aa3;--card:#151518;--secondary:#1d1d22;--border:#2c2c33;--chart-1:#4f8df7;--chart-4:#a77bf3;--success:#2fbf71;--warning:#e0a325;--destructive:#ef5050;--font-sans:system-ui,-apple-system,"Segoe UI",sans-serif;--font-mono:ui-monospace,"JetBrains Mono",Menlo,monospace;--radius:8px}
+@media (prefers-color-scheme: light){:root{--background:#ffffff;--foreground:#18181b;--muted-foreground:#5f5f69;--card:#f6f6f8;--secondary:#ececf0;--border:#d9d9e0;--chart-1:#2563eb;--chart-4:#7c3aed;--success:#15803d;--warning:#b45309;--destructive:#dc2626}}
+html{background:var(--background);color:var(--foreground);font-family:var(--font-sans)}
+body{max-width:760px;margin:0 auto!important;padding:16px}
+
+  :root { --gap: 14px; }
+  body { margin: 0; }
+  h2 { font-size: 15px; margin: 22px 0 4px; letter-spacing: .01em; }
+  h2:first-child { margin-top: 4px; }
+  p.sub { margin: 0 0 10px; color: var(--muted-foreground); font-size: 12.5px; line-height: 1.45; }
+  .chips { display: flex; gap: 6px; flex-wrap: wrap; margin: 2px 0 6px; }
+  .chip { font: 600 11px var(--font-mono); padding: 3px 8px; border-radius: 999px; border: 1px solid var(--border); }
+  .chip.done { background: color-mix(in srgb, var(--success) 18%, transparent); border-color: color-mix(in srgb, var(--success) 50%, transparent); }
+  .chip.next { background: color-mix(in srgb, var(--warning) 18%, transparent); border-color: color-mix(in srgb, var(--warning) 55%, transparent); }
+  svg { display: block; width: 100%; height: auto; }
+  svg text { font-family: var(--font-sans); fill: var(--foreground); }
+  svg .mono { font-family: var(--font-mono); }
+  svg .muted { fill: var(--muted-foreground); }
+  .cmp { display: grid; grid-template-columns: 1fr 1fr; gap: var(--gap); }
+  @media (max-width: 520px) { .cmp { grid-template-columns: 1fr; } }
+  .cap { font-size: 11.5px; color: var(--muted-foreground); margin-top: 4px; line-height: 1.4; }
+</style></head>
+<body>
+
+<div class="chips">
+  <span class="chip done">M0 harness ✓</span>
+  <span class="chip done">M1 triage agent ✓</span>
+  <span class="chip done">M2 dump + drgn ✓</span>
+  <span class="chip done">M3 live surgery ✓</span>
+  <span class="chip next">M4 model + eval: next</span>
+  <span class="chip">M5 real Proxmox VMs</span>
+</div>
+
+<h2>1 · Where the surgeon sits</h2>
+<p class="sub">Same idea as the viral demo, different floor. They wrote their own hypervisor (Ring -1, AMD only). We stand on KVM + QEMU, which already give us a debugger port and a control socket, so we get the "watch from below" view on Rocinante's Intel CPU without writing a hypervisor.</p>
+
+<div class="cmp">
+<div>
+<svg viewBox="0 0 340 250" role="img" aria-label="llm.asm stack">
+  <text x="170" y="16" text-anchor="middle" font-size="12" font-weight="700">llm.asm "Ring -1 Surgeon"</text>
+  <rect x="20" y="28" width="300" height="44" rx="7" style="fill:var(--secondary);stroke:var(--border)"/>
+  <text x="170" y="48" text-anchor="middle" font-size="12" font-weight="600">Linux 5.15 (Ring 0)</text>
+  <text x="170" y="63" text-anchor="middle" font-size="10.5" class="muted">test module crashes here</text>
+  <rect x="20" y="80" width="300" height="70" rx="7" style="fill:color-mix(in srgb,var(--chart-4) 22%,transparent);stroke:var(--chart-4)"/>
+  <text x="170" y="100" text-anchor="middle" font-size="12" font-weight="600">Custom 75 KB SVM hypervisor (Ring -1)</text>
+  <text x="170" y="117" text-anchor="middle" font-size="10.5" class="muted">+ MiniCPM 2B model running inside it</text>
+  <text x="170" y="133" text-anchor="middle" font-size="10.5" class="muted">catches #PF/#DE/#UD, patches RAM via NPT</text>
+  <rect x="20" y="158" width="300" height="34" rx="7" style="fill:var(--card);stroke:var(--border)"/>
+  <text x="170" y="180" text-anchor="middle" font-size="12">AMD CPU (SVM + NPT required)</text>
+  <text x="170" y="216" text-anchor="middle" font-size="10.5" class="muted">months of assembly, AMD only,</text>
+  <text x="170" y="231" text-anchor="middle" font-size="10.5" class="muted">demo itself ran nested inside QEMU</text>
+</svg>
+</div>
+<div>
+<svg viewBox="0 0 340 250" role="img" aria-label="crash-surgeon stack">
+  <text x="170" y="16" text-anchor="middle" font-size="12" font-weight="700">crash-surgeon (ours)</text>
+  <rect x="20" y="28" width="190" height="44" rx="7" style="fill:var(--secondary);stroke:var(--border)"/>
+  <text x="115" y="48" text-anchor="middle" font-size="12" font-weight="600">Guest Linux 6.18 LTS</text>
+  <text x="115" y="63" text-anchor="middle" font-size="10.5" class="muted">crash_mod: pf de ud …</text>
+  <rect x="20" y="80" width="190" height="70" rx="7" style="fill:var(--card);stroke:var(--border)"/>
+  <text x="115" y="100" text-anchor="middle" font-size="12" font-weight="600">QEMU + KVM</text>
+  <text x="115" y="117" text-anchor="middle" font-size="10.5" class="muted">gdb stub  ·  QMP socket</text>
+  <text x="115" y="133" text-anchor="middle" font-size="10.5" class="muted">(stock, nothing custom)</text>
+  <rect x="20" y="158" width="300" height="34" rx="7" style="fill:var(--card);stroke:var(--border)"/>
+  <text x="170" y="180" text-anchor="middle" font-size="12">Rocinante · Intel Core Ultra 9 (VT-x)</text>
+  <rect x="228" y="28" width="92" height="122" rx="7" style="fill:color-mix(in srgb,var(--chart-1) 22%,transparent);stroke:var(--chart-1)"/>
+  <text x="274" y="58" text-anchor="middle" font-size="12" font-weight="700">surgeon</text>
+  <text x="274" y="74" text-anchor="middle" font-size="10.5" class="muted">Python agent</text>
+  <text x="274" y="96" text-anchor="middle" font-size="10" class="mono muted">gdb</text>
+  <text x="274" y="110" text-anchor="middle" font-size="10" class="mono muted">capstone</text>
+  <text x="274" y="124" text-anchor="middle" font-size="10" class="mono muted">drgn</text>
+  <text x="274" y="138" text-anchor="middle" font-size="10" class="mono muted">qmp</text>
+  <path d="M228 104 H212" style="stroke:var(--chart-1);stroke-width:2" marker-end="url(#a1)"/>
+  <path d="M212 112 H228" style="stroke:var(--chart-1);stroke-width:2" marker-end="url(#a1)"/>
+  <defs><marker id="a1" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L8 4L0 8z" style="fill:var(--chart-1)"/></marker></defs>
+  <text x="170" y="216" text-anchor="middle" font-size="10.5" class="muted">a weekend of Python + shell,</text>
+  <text x="170" y="231" text-anchor="middle" font-size="10.5" class="muted">works on any QEMU/KVM guest (Proxmox too)</text>
+</svg>
+</div>
+</div>
+
+<h2>2 · Anatomy of one crash (real run, trigger <code>pf</code>)</h2>
+<p class="sub">Read top to bottom. The key move is step ③: the guest is frozen <em>inside</em> the kernel's crash handler, before it prints anything, and everything after that happens while it sits there.</p>
+
+<svg viewBox="0 0 700 600" role="img" aria-label="sequence diagram of one crash">
+  <defs>
+    <marker id="ar" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L8 4L0 8z" style="fill:var(--foreground)"/></marker>
+    <marker id="ab" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L8 4L0 8z" style="fill:var(--chart-1)"/></marker>
+    <marker id="ad" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L8 4L0 8z" style="fill:var(--destructive)"/></marker>
+  </defs>
+  <!-- lanes -->
+  <g font-size="12" font-weight="700" text-anchor="middle">
+    <rect x="10" y="8" width="150" height="30" rx="6" style="fill:var(--secondary);stroke:var(--border)"/><text x="85" y="28">guest: crash_mod</text>
+    <rect x="185" y="8" width="150" height="30" rx="6" style="fill:var(--secondary);stroke:var(--border)"/><text x="260" y="28">guest: kernel</text>
+    <rect x="360" y="8" width="150" height="30" rx="6" style="fill:var(--card);stroke:var(--border)"/><text x="435" y="28">QEMU stub / QMP</text>
+    <rect x="535" y="8" width="155" height="30" rx="6" style="fill:color-mix(in srgb,var(--chart-1) 22%,transparent);stroke:var(--chart-1)"/><text x="612" y="28">surgeon agent</text>
+  </g>
+  <g style="stroke:var(--border);stroke-dasharray:3 4">
+    <line x1="85" y1="38" x2="85" y2="590"/><line x1="260" y1="38" x2="260" y2="590"/>
+    <line x1="435" y1="38" x2="435" y2="590"/><line x1="612" y1="38" x2="612" y2="590"/>
+  </g>
+
+  <!-- 1 -->
+  <path d="M612 62 H439" style="stroke:var(--chart-1);stroke-width:1.6" marker-end="url(#ab)"/>
+  <text x="525" y="52" text-anchor="middle" font-size="11">① boot paused, set hw breakpoints</text>
+  <text x="525" y="76" text-anchor="middle" font-size="10" class="mono muted">page_fault_oops · die · panic</text>
+
+  <!-- 2 -->
+  <rect x="20" y="96" width="130" height="38" rx="5" style="fill:color-mix(in srgb,var(--destructive) 16%,transparent);stroke:var(--destructive)"/>
+  <text x="85" y="112" text-anchor="middle" font-size="10.5" class="mono">mov [rax], 0xdeadbeef</text>
+  <text x="85" y="127" text-anchor="middle" font-size="10" class="muted">rax = 0 → #PF</text>
+  <path d="M150 115 H256" style="stroke:var(--destructive);stroke-width:1.6" marker-end="url(#ad)"/>
+  <text x="203" y="105" text-anchor="middle" font-size="10.5">② fault</text>
+
+  <!-- 3 -->
+  <rect x="195" y="146" width="130" height="40" rx="5" style="fill:var(--card);stroke:var(--border)"/>
+  <text x="260" y="162" text-anchor="middle" font-size="10.5" class="mono">exc_page_fault</text>
+  <text x="260" y="177" text-anchor="middle" font-size="10.5" class="mono">→ page_fault_oops</text>
+  <path d="M325 166 H431" style="stroke:var(--foreground);stroke-width:1.6" marker-end="url(#ar)"/>
+  <text x="378" y="156" text-anchor="middle" font-size="10.5">③ breakpoint</text>
+  <rect x="370" y="196" width="130" height="24" rx="12" style="fill:color-mix(in srgb,var(--warning) 22%,transparent);stroke:var(--warning)"/>
+  <text x="435" y="212" text-anchor="middle" font-size="10.5" font-weight="700">ALL vCPUs FROZEN</text>
+  <rect x="440" y="196" width="0" height="0"/>
+  <line x1="260" y1="190" x2="260" y2="560" style="stroke:var(--warning);stroke-width:5;opacity:.35"/>
+  <text x="248" y="380" text-anchor="end" font-size="10" class="muted" transform="rotate(-90 248 380)">oops not printed yet</text>
+
+  <!-- 4 -->
+  <path d="M612 246 H439" style="stroke:var(--chart-1);stroke-width:1.6" marker-end="url(#ab)"/>
+  <text x="525" y="236" text-anchor="middle" font-size="11">④ read pt_regs, 32 code bytes,</text>
+  <text x="525" y="260" text-anchor="middle" font-size="10" class="muted">__preempt_count, module symbols</text>
+  <path d="M439 272 H608" style="stroke:var(--foreground);stroke-width:1.2;stroke-dasharray:4 3" marker-end="url(#ar)"/>
+
+  <!-- 5 -->
+  <rect x="545" y="282" width="135" height="42" rx="5" style="fill:var(--card);stroke:var(--border)"/>
+  <text x="612" y="299" text-anchor="middle" font-size="10.5">⑤ Capstone decode</text>
+  <text x="612" y="315" text-anchor="middle" font-size="10" class="muted mono">writes 0x0 via rax</text>
+
+  <!-- 6 -->
+  <path d="M612 346 H439" style="stroke:var(--chart-1);stroke-width:1.6" marker-end="url(#ab)"/>
+  <text x="525" y="336" text-anchor="middle" font-size="11">⑥ dump-guest-memory</text>
+  <path d="M439 362 H608" style="stroke:var(--foreground);stroke-width:1.2;stroke-dasharray:4 3" marker-end="url(#ar)"/>
+  <text x="525" y="376" text-anchor="middle" font-size="10" class="muted">528 MiB ELF core · 0.23 s</text>
+
+  <!-- 7 -->
+  <rect x="545" y="388" width="135" height="58" rx="5" style="fill:var(--card);stroke:var(--border)"/>
+  <text x="612" y="405" text-anchor="middle" font-size="10.5">⑦ drgn on the dump</text>
+  <text x="612" y="420" text-anchor="middle" font-size="10" class="muted">backtrace · locks</text>
+  <text x="612" y="434" text-anchor="middle" font-size="10" class="muted">tasks · dmesg · 0.1 s</text>
+
+  <!-- 8 -->
+  <rect x="545" y="458" width="135" height="40" rx="5" style="fill:color-mix(in srgb,var(--success) 18%,transparent);stroke:var(--success)"/>
+  <text x="612" y="474" text-anchor="middle" font-size="10.5" font-weight="700">⑧ verdict + report</text>
+  <text x="612" y="489" text-anchor="middle" font-size="10" class="mono">PATCH_CANDIDATE</text>
+
+  <!-- 9 -->
+  <path d="M612 520 H439" style="stroke:var(--chart-1);stroke-width:1.6" marker-end="url(#ab)"/>
+  <text x="525" y="510" text-anchor="middle" font-size="11">⑨ default: detach (observe only)</text>
+  <path d="M431 540 H264" style="stroke:var(--foreground);stroke-width:1.6" marker-end="url(#ar)"/>
+  <text x="348" y="531" text-anchor="middle" font-size="10.5">resume</text>
+  <rect x="190" y="552" width="140" height="34" rx="5" style="fill:color-mix(in srgb,var(--destructive) 16%,transparent);stroke:var(--destructive)"/>
+  <text x="260" y="568" text-anchor="middle" font-size="10.5">Linux prints Oops,</text>
+  <text x="260" y="581" text-anchor="middle" font-size="10" class="muted">kills the shell. PID 1 lives.</text>
+</svg>
+<p class="cap">Measured on the <code>pf</code> run: boot to fault 0.94–1.27 s · gdb evidence ~2.0 s · memory dump 0.23 s · drgn 0.10 s. With <code>--patch</code>, step ⑨ becomes "patch bytes, restore registers, resume" (1.2 s) and the red box at the bottom never happens: see section 5.</p>
+
+</body></html>
