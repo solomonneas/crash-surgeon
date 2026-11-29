@@ -25,11 +25,13 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import gzip
 import json
 import os
 import random
 import re
 import socket
+import shutil
 import subprocess
 import sys
 import time
@@ -283,7 +285,7 @@ def triage(rep: Report, first) -> None:
         rep.reasons.append(f"no safe rule for {m}")
 
 
-def collect(gdb: Gdb, rep: Report, stop: dict):
+def collect(gdb: Gdb, rep: Report, stop: dict, module_dir: Path, gdb_helpers: Path):
     frame = stop.get("frame", {})
     rep.hook = frame.get("func")
     reg_expr = HOOKS.get(rep.hook)
@@ -308,8 +310,8 @@ def collect(gdb: Gdb, rep: Report, stop: dict):
     ip = regs["ip"]
 
     # Module symbols: walks the guest's module list and loads matching .ko files.
-    gdb.cli(f"source {GDB_HELPERS}", timeout=60)
-    gdb.cli(f"lx-symbols {MODULE_DIR}", timeout=60)
+    gdb.cli(f"source {gdb_helpers}", timeout=60)
+    gdb.cli(f"lx-symbols {module_dir}", timeout=60)
     rep.symbol = gdb.cli(f"info symbol {ip:#x}").splitlines()[0].split(" in section")[0]
     rep.source_line = gdb.cli(f"info line *{ip:#x}").split(" starts at")[0]
 
@@ -318,20 +320,34 @@ def collect(gdb: Gdb, rep: Report, stop: dict):
     cap_regs.update({"rip": ip, "rsp": regs["sp"]})
     first = decode(gdb, rep, ip, cap_regs)
 
-    raw_pc = gdb.eval_int("$lx_per_cpu(__preempt_count)") & 0xFFFFFFFF
+    try:
+        raw_pc = gdb.eval_int("$lx_per_cpu(__preempt_count)")
+        preempt_source = "__preempt_count"
+    except GdbError:
+        # Ubuntu 6.8 stores the counter in x86's per-cpu hot structure.
+        raw_pc = gdb.eval_int("$lx_per_cpu(pcpu_hot).preempt_count")
+        preempt_source = "pcpu_hot.preempt_count"
+    raw_pc &= 0xFFFFFFFF
     pc = raw_pc & ~PREEMPT_NEED_RESCHED
+    try:
+        task_name = gdb.eval("$lx_current().comm")
+        task_pid = gdb.eval_int("$lx_current().pid")
+    except GdbError:
+        task_name = gdb.eval("$lx_per_cpu(pcpu_hot).current_task->comm")
+        task_pid = gdb.eval_int("$lx_per_cpu(pcpu_hot).current_task->pid")
     rep.context = {
         "cs": f"{regs['cs']:#x}",
         "cpl": regs["cs"] & 3,
         "irqs_enabled_at_fault": bool(regs["flags"] & X86_EFLAGS_IF),
         "preempt_count_raw": f"{raw_pc:#x}",
         "preempt_count": pc & PREEMPT_MASK,
+        "preempt_count_source": preempt_source,
         "in_softirq": bool(pc & SOFTIRQ_MASK),
         "in_hardirq": bool(pc & HARDIRQ_MASK),
         "in_nmi": bool(pc & NMI_MASK),
         "in_module": ip >= MODULES_START,
-        "task": gdb.eval("$lx_current().comm").split(",")[0].strip('"'),
-        "pid": gdb.eval_int("$lx_current().pid"),
+        "task": task_name.split(",")[0].strip('"'),
+        "pid": task_pid,
     }
 
     # Heuristic: words on the faulting stack that point into kernel text.
@@ -353,7 +369,7 @@ def short_path(path: str) -> str:
     return path
 
 
-def dump_guest(rep: Report, qmp_path: str, dest: Path) -> bool:
+def dump_guest(rep: Report, qmp_path: str, dest: Path, remote_path: str | None = None) -> bool:
     """Write guest RAM plus per-CPU register notes to an ELF core over QMP."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.exists():
@@ -363,12 +379,35 @@ def dump_guest(rep: Report, qmp_path: str, dest: Path) -> bool:
     try:
         mon.connect()
         status = mon.cmd("query-status")
-        mon.cmd("dump-guest-memory", paging=False, protocol=f"file:{dest}")
+        target = remote_path or str(dest)
+        mon.cmd("dump-guest-memory", paging=False, protocol=f"file:{target}")
     except Exception as e:  # report, do not abort triage
         rep.reasons.append(f"memory dump failed: {e}")
+        if remote_path:
+            subprocess.run(["ssh", "proxmox-host", "rm", "-f", "--", remote_path],
+                           check=False, timeout=30, capture_output=True, text=True)
         return False
     finally:
         mon.close()
+    if remote_path:
+        compressed_dest = dest.with_suffix(dest.suffix + ".gz")
+        try:
+            with compressed_dest.open("wb") as compressed:
+                transfer = subprocess.run(["ssh", "proxmox-host", "gzip", "-1", "-c", "--",
+                                           remote_path], stdout=compressed, stderr=subprocess.PIPE,
+                                          timeout=600, check=False)
+            if transfer.returncode:
+                detail = transfer.stderr.decode(errors="replace").strip()
+                raise RuntimeError(detail or f"ssh gzip exited {transfer.returncode}")
+            with gzip.open(compressed_dest, "rb") as source, dest.open("wb") as output:
+                shutil.copyfileobj(source, output)
+        except (OSError, subprocess.SubprocessError, RuntimeError) as e:
+            rep.reasons.append(f"memory dump copy from proxmox-host failed: {e}")
+            return False
+        finally:
+            compressed_dest.unlink(missing_ok=True)
+            subprocess.run(["ssh", "proxmox-host", "rm", "-f", "--", remote_path],
+                           check=False, timeout=30, capture_output=True, text=True)
     rep.dump = {"path": str(dest), "size_mib": dest.stat().st_size // 2**20,
                 "seconds": round(time.monotonic() - t, 2), "vm_status": status.get("status")}
     return True
@@ -397,10 +436,11 @@ def bug_site(prog, mod, ip: int) -> dict | None:
     return None
 
 
-def analyze_dump(rep: Report, dump: Path, regs_addr: int, ip: int) -> None:
+def analyze_dump(rep: Report, dump: Path, regs_addr: int, ip: int, vmlinux: Path,
+                 module_dir: Path) -> None:
     prog = drgn.Program()
     prog.set_core_dump(str(dump))
-    prog.load_debug_info([str(VMLINUX), *map(str, MODULE_DIR.glob("*.ko"))])
+    prog.load_debug_info([str(vmlinux), *map(str, module_dir.glob("*.ko"))])
     out: dict = {}
 
     frames = []
@@ -565,45 +605,67 @@ def main(argv=None) -> int:
     ap.add_argument("--model", default=None, help="Ollama model tag (default: decider.DEFAULT_MODEL)")
     ap.add_argument("--patch", action="store_true",
                     help="M3: apply PATCH_CANDIDATE fixes live and resume; freeze on HALT_FOR_DUMP")
+    ap.add_argument("--attach", action="store_true",
+                    help="attach to an already-running QEMU guest; never launch QEMU")
+    ap.add_argument("--gdb", help="GDB stub endpoint HOST:PORT (required with --attach)")
+    ap.add_argument("--qmp", help="local QMP socket path, usually forwarded over SSH (required with --attach)")
+    ap.add_argument("--vmlinux", type=Path, default=VMLINUX, help="matching uncompressed debug vmlinux")
+    ap.add_argument("--module-dir", type=Path, default=MODULE_DIR,
+                    help="directory containing the matching crash_mod.ko")
     args = ap.parse_args(argv)
+
+    if args.attach and (not args.gdb or not args.qmp):
+        ap.error("--attach requires --gdb HOST:PORT and --qmp SOCKET")
+    if args.attach and args.patch:
+        ap.error("--patch is disabled in --attach mode")
+    args.vmlinux = Path(os.path.abspath(args.vmlinux))
+    args.module_dir = args.module_dir.resolve()
+    args.out = args.out.resolve()
 
     args.out.mkdir(parents=True, exist_ok=True)
     (ROOT / "build/logs").mkdir(parents=True, exist_ok=True)
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     serial_log = ROOT / f"build/logs/surgeon-{args.trigger}-{stamp}.serial.log"
-    port = free_port()
-    qmp_sock = ROOT / f"build/qmp-surgeon-{port}.sock"
+    port = free_port() if not args.attach else None
+    qmp_sock = Path(args.qmp) if args.attach else ROOT / f"build/qmp-surgeon-{port}.sock"
     dump_path = DUMP_DIR / f"{stamp}-{args.trigger}.vmcore"
-    env = dict(os.environ, GDB_PORT=str(port), PAUSED="1", QMP_SOCK=str(qmp_sock),
-               CMDLINE_EXTRA=f"cs.test={args.trigger}" + (" cs.again=1" if args.patch else ""))
+    remote_dump = f"/var/tmp/crash-surgeon-{os.getpid()}-{stamp}-{args.trigger}.vmcore" if args.attach else None
     rep = Report(trigger=args.trigger)
     t0 = time.monotonic()
-    with open(serial_log, "w") as log:
-        qemu = subprocess.Popen([str(ROOT / "scripts/run-qemu.sh")], env=env,
-                                stdout=log, stderr=subprocess.STDOUT)
+    qemu = None
+    if not args.attach:
+        env = dict(os.environ, GDB_PORT=str(port), PAUSED="1", QMP_SOCK=str(qmp_sock),
+                   CMDLINE_EXTRA=f"cs.test={args.trigger}" + (" cs.again=1" if args.patch else ""))
+        with open(serial_log, "w") as log:
+            qemu = subprocess.Popen([str(ROOT / "scripts/run-qemu.sh")], env=env,
+                                    stdout=log, stderr=subprocess.STDOUT)
     gdb = None
     try:
-        wait_port(port)
-        gdb = Gdb(VMLINUX, MODULE_DIR)
-        gdb.cli(f"target remote 127.0.0.1:{port}")
+        if not args.attach:
+            wait_port(port)
+        gdb = Gdb(args.vmlinux, args.module_dir)
+        endpoint = args.gdb if args.attach else f"127.0.0.1:{port}"
+        gdb.cli(f"target remote {endpoint}")
         for hook in HOOKS:
             gdb.cli(f"hbreak {hook}")
-        stop = gdb.run_until_stop(lambda: qemu.poll() is None, args.timeout)
+        stop = gdb.run_until_stop(lambda: qemu is None or qemu.poll() is None, args.timeout)
         rep.timings["boot_to_fault"] = time.monotonic() - t0
         if stop is None or stop.get("reason") != "breakpoint-hit":
             rep.verdict = "NO_FATAL_FAULT"
             rep.reasons.append("guest finished without reaching a fatal path")
         else:
             t1 = time.monotonic()
-            first, regs_addr = collect(gdb, rep, stop)
+            helper_path = ROOT / "agent/gdb_helpers.py" if args.attach else GDB_HELPERS
+            first, regs_addr = collect(gdb, rep, stop, args.module_dir, helper_path)
             rep.timings["gdb_evidence"] = time.monotonic() - t1
             if regs_addr is not None:
                 # The vCPUs are still halted by the stub, so the dump is the
                 # exact machine state at the fault, before Linux reacts.
-                if not args.no_dump and dump_guest(rep, str(qmp_sock), dump_path):
+                if not args.no_dump and dump_guest(rep, str(qmp_sock), dump_path, remote_dump):
                     t2 = time.monotonic()
                     try:
-                        analyze_dump(rep, dump_path, regs_addr, int(rep.regs["ip"], 16))
+                        analyze_dump(rep, dump_path, regs_addr, int(rep.regs["ip"], 16),
+                                     args.vmlinux, args.module_dir)
                     except Exception as e:
                         rep.reasons.append(f"drgn analysis failed: {e}")
                     rep.timings["dump_and_drgn"] = time.monotonic() - t2
@@ -627,7 +689,7 @@ def main(argv=None) -> int:
                 operate(gdb, rep)
                 rep.timings["surgery"] = time.monotonic() - t3
                 # Keep the breakpoints armed: a second fault means the patch failed.
-                again = gdb.run_until_stop(lambda: qemu.poll() is None, args.timeout)
+                again = gdb.run_until_stop(lambda: qemu is None or qemu.poll() is None, args.timeout)
                 if again is not None and again.get("reason") == "breakpoint-hit":
                     rep.outcome = "REFAULTED"
                     rep.reasons.append(f"faulted again in {again.get('frame', {}).get('func')}")
@@ -645,16 +707,18 @@ def main(argv=None) -> int:
     finally:
         if gdb:
             gdb.close()
-        try:
-            qemu.wait(timeout=30)
-        except subprocess.TimeoutExpired:
-            qemu.kill()
-            qemu.wait()
-        qmp_sock.unlink(missing_ok=True)
+        if qemu is not None:
+            try:
+                qemu.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                qemu.kill()
+                qemu.wait()
+        if not args.attach:
+            qmp_sock.unlink(missing_ok=True)
         if not args.keep_dump:
             dump_path.unlink(missing_ok=True)
 
-    serial = serial_log.read_text(errors="replace").splitlines()
+    serial = serial_log.read_text(errors="replace").splitlines() if not args.attach else []
     seen = set()
     for line in serial:
         line = line.rstrip("\r")

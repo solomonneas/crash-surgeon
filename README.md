@@ -36,7 +36,9 @@ Diagrams (open in a browser): [overview](docs/visuals/overview.html) and
   `crash_mod`), a `die_addr` hook for #GP faults, a bug-table check that
   stops `BUG()` from being patched, and `--decider model` (local Ollama) that
   can veto a patch but never force one. Results below.
-- **Next, M5:** triage-only against a real Proxmox VM.
+- **M5 done:** observe-only triage against a disposable Proxmox VM for `pf`,
+  `danger`, and core-kernel `coremem` faults.
+- Proxmox runbook and reports: [docs/proxmox.md](docs/proxmox.md).
 
 Not done: a full-VM rollback snapshot (`savevm` needs a writable disk image,
 and this guest runs from an initramfs only). Guest uptime does not advance
