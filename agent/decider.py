@@ -12,7 +12,7 @@ import time
 import urllib.request
 
 OLLAMA = "http://127.0.0.1:11434/api/chat"
-DEFAULT_MODEL = "qwen3:8b"
+DEFAULT_MODEL = "qwen3.5:9b"
 ACTIONS = ("PATCH", "PASS_TO_LINUX", "HALT_FOR_DUMP")
 
 SYSTEM = """You triage Linux kernel crashes from outside a virtual machine.
