@@ -1,0 +1,4 @@
+capstone==5.0.9
+drgn==0.3.0
+pygdbmi==0.11.0.0
+qemu.qmp==0.0.6

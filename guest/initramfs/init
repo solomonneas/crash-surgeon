@@ -1,0 +1,25 @@
+#!/bin/sh
+# PID 1 for the crash-surgeon guest.
+# Kernel cmdline: cs.test=<pf|de|ud|extable|danger> runs one trigger, then powers off.
+#                 cs.wait=<seconds> sleeps before the trigger (time to attach a debugger).
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null
+insmod /crash_mod.ko
+test="" wait=0
+for arg in $(cat /proc/cmdline); do
+  case "$arg" in
+    cs.test=*) test="${arg#cs.test=}" ;;
+    cs.wait=*) wait="${arg#cs.wait=}" ;;
+  esac
+done
+echo "crash-surgeon guest up: $(uname -r), boot_id $(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
+if [ -n "$test" ]; then
+  sleep "$wait"
+  # Child process: an oops kills the child, PID 1 keeps going.
+  sh -c "echo $test > /proc/crash"
+  echo "cs: trigger '$test' child exit=$? uptime=$(cut -d' ' -f1 /proc/uptime)"
+  echo "cs: done"
+  poweroff -f
+fi
+exec setsid cttyhack sh
