@@ -1,4 +1,4 @@
-.PHONY: all fetch kernel initramfs smoke gdb-smoke run clean
+.PHONY: all fetch kernel initramfs smoke gdb-smoke report m1 run clean
 all: kernel initramfs
 fetch:
 	scripts/fetch-kernel.sh
@@ -10,6 +10,14 @@ smoke:
 	scripts/smoke.sh
 gdb-smoke:
 	for t in pf de ud; do scripts/gdb-smoke.sh $$t || exit 1; done
+T ?= pf
+.venv/.stamp: requirements.txt
+	python3 -m venv .venv && .venv/bin/pip install -q -r requirements.txt
+	touch $@
+report: .venv/.stamp
+	.venv/bin/python agent/surgeon.py --trigger $(T)
+m1: .venv/.stamp
+	.venv/bin/python agent/m1_check.py
 run:
 	scripts/run-qemu.sh
 clean:

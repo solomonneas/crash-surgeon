@@ -11,8 +11,12 @@ art: [docs/design.md](docs/design.md).
 - **M0 done:** debug kernel (Linux 6.18.65 LTS, `tinyconfig` + DWARF5,
   `nokaslr`), busybox initramfs, `crash_mod` fault triggers, QEMU launcher
   with GDB stub and QMP, smoke tests.
-- **Next, M1:** Python agent that stops on the fatal path, reads `pt_regs`,
-  decodes with Capstone, symbolizes, and writes a report.
+- **M1 done:** `agent/surgeon.py` boots the guest paused, stops on the fatal
+  path, reads the faulting `pt_regs`, decodes with Capstone, symbolizes module
+  code via `lx-symbols`, reads `preempt_count`, scans the stack, and writes a
+  Markdown + JSON report under `build/reports/`. Verdicts are advisory: M1
+  never writes to the guest.
+- **Next, M2:** QMP snapshot + `dump-guest-memory` + drgn in the report.
 
 ## Quick start
 
@@ -23,9 +27,12 @@ kernel build deps (`flex`, `bison`, `libelf-dev`, `bc`).
 make all          # fetch + checksum kernel, build bzImage/vmlinux, module, initramfs
 make smoke        # boot once per trigger, assert the expected oops
 make gdb-smoke    # stop in page_fault_oops / die and print the faulting instruction
+make report T=pf # M1 agent on one trigger, prints the report path
+make m1           # M1 acceptance: all five triggers, asserts each report
 make run          # interactive shell; try: sh -c 'echo pf > /proc/crash'
-python3 -m venv .venv && .venv/bin/pip install -r requirements.txt   # agent deps
 ```
+
+`make report` and `make m1` create `.venv` from `requirements.txt` on first use.
 
 Triggers (`/proc/crash`): `pf` NULL store, `de` divide by zero, `ud` raw
 `ud2`, `extable` fault fixed up by the kernel, `danger` NULL store with a
@@ -45,3 +52,17 @@ up and `get_user` returns `-EFAULT`.
 
 `gdb-smoke` uses hardware breakpoints (`hbreak`) because gdb attaches before
 the compressed kernel has unpacked itself over the target addresses.
+
+## Triage rules (M1, deterministic)
+
+`HALT_FOR_DUMP` when any of these hold at the fault: `preempt_count > 0` (lock
+held or preemption off), hard IRQ, soft IRQ or NMI context, interrupts
+disabled, the fault is in core kernel text, or no rule matches the instruction.
+Otherwise `PATCH_CANDIDATE` with a suggested patch: NOP a faulting store,
+`div` -> `xor eax,eax`, `ud2` -> NOPs. Non-kernel-mode faults are
+`PASS_TO_LINUX`.
+
+The kernel config turns on `DEBUG_ATOMIC_SLEEP` because it selects
+`PREEMPT_COUNT`. Without it, under `PREEMPT_NONE`, `spin_lock()` does not touch
+`preempt_count` and the `danger` trigger looks safe to patch. On x86 the top
+bit of `__preempt_count` is an inverted need-resched flag and is masked off.
