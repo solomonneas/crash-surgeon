@@ -58,6 +58,7 @@ REPORT_DIR = ROOT / "build/reports"
 HOOKS = {
     "page_fault_oops": "$rdi",  # page_fault_oops(regs, error_code, address)
     "die": "$rsi",              # die(str, regs, err)
+    "die_addr": "$rsi",         # die_addr(str, regs, err, gp_addr): #GP, e.g. non-canonical
     "panic": None,              # report only, no pt_regs
 }
 
@@ -162,6 +163,7 @@ class Report:
     patch_bytes: str | None = None
     surgery: dict = field(default_factory=dict)
     outcome: str | None = None
+    model: dict = field(default_factory=dict)
     dump: dict = field(default_factory=dict)
     drgn: dict = field(default_factory=dict)
     serial_tail: list = field(default_factory=list)
@@ -236,6 +238,9 @@ def triage(rep: Report, first) -> None:
         halt.append("interrupts were disabled at the fault")
     if not ctx.get("in_module"):
         halt.append("fault is in core kernel text, out of scope for patching")
+    site = rep.drgn.get("bug_site")
+    if site:
+        halt.append(f"faulting address is a BUG() assertion at {site['file']}:{site['line']}")
     for lock in rep.drgn.get("module_locks", []):
         if lock["locked"]:
             halt.append(f"drgn: spinlock {lock['name']} is held")
@@ -282,8 +287,11 @@ def collect(gdb: Gdb, rep: Report, stop: dict):
     frame = stop.get("frame", {})
     rep.hook = frame.get("func")
     reg_expr = HOOKS.get(rep.hook)
-    if rep.hook == "die":
+    if rep.hook in ("die", "die_addr"):
         rep.message = gdb.eval("(char *)$rdi").split(" ", 1)[-1].strip('"')
+        if rep.hook == "die_addr":
+            rep.fault_address = gdb.eval_int("$rcx")
+            rep.error_code = gdb.eval_int("$rdx")
     elif rep.hook == "page_fault_oops":
         rep.error_code = gdb.eval_int("$rsi")
         rep.fault_address = gdb.eval_int("$rdx")
@@ -376,6 +384,19 @@ def lock_state(obj: Object) -> bool | None:
     return None
 
 
+def bug_site(prog, mod, ip: int) -> dict | None:
+    """Is ip a BUG()/WARN() site in this module's __bug_table? (relative pointers, x86-64)"""
+    table = mod.bug_table
+    for i in range(mod.num_bugs.value_()):
+        entry = table[i]
+        disp_addr = entry.bug_addr_disp.address_
+        if disp_addr + entry.bug_addr_disp.value_() == ip:
+            file_addr = entry.file_disp.address_ + entry.file_disp.value_()
+            return {"file": prog.read(file_addr, 64).split(b"\0")[0].decode(errors="replace"),
+                    "line": entry.line.value_(), "flags": entry.flags.value_()}
+    return None
+
+
 def analyze_dump(rep: Report, dump: Path, regs_addr: int, ip: int) -> None:
     prog = drgn.Program()
     prog.set_core_dump(str(dump))
@@ -411,6 +432,7 @@ def analyze_dump(rep: Report, dump: Path, regs_addr: int, ip: int) -> None:
             if held is not None:
                 locks.append({"name": sym.name, "type": obj.type_.type_name(), "locked": held})
         out["module_of_fault"] = mod.name.string_().decode()
+        out["bug_site"] = bug_site(prog, mod, ip)
     out["module_locks"] = locks
 
     states = {}
@@ -481,6 +503,10 @@ def render(rep: Report) -> str:
               f"`{sg['resume_rip']}`, rsp `{sg['resume_rsp']}`"]
     elif rep.outcome:
         L += ["", f"- **Outcome:** `{rep.outcome}`"]
+    if rep.model.get("action"):
+        L += ["", f"## Model opinion ({rep.model['model']}, {rep.model['seconds']}s)", "",
+              f"- Proposed action: `{rep.model['action']}` (can only veto a patch, never force one)",
+              f"- Diagnosis: {rep.model['diagnosis']}", f"- Reason: {rep.model['reason']}"]
     L += ["", "## Fault", ""]
     L.append(f"- Hook: `{rep.hook}`" + (f", message: {rep.message}" if rep.message else ""))
     if rep.fault_address is not None:
@@ -534,6 +560,9 @@ def main(argv=None) -> int:
     ap.add_argument("--out", type=Path, default=REPORT_DIR)
     ap.add_argument("--no-dump", action="store_true", help="skip the QMP dump and drgn (M1 behaviour)")
     ap.add_argument("--keep-dump", action="store_true", help="keep the vmcore (about guest RAM size)")
+    ap.add_argument("--decider", choices=["rules", "model"], default="rules",
+                    help="model: a local Ollama model may veto a patch and writes a diagnosis")
+    ap.add_argument("--model", default=None, help="Ollama model tag (default: decider.DEFAULT_MODEL)")
     ap.add_argument("--patch", action="store_true",
                     help="M3: apply PATCH_CANDIDATE fixes live and resume; freeze on HALT_FOR_DUMP")
     args = ap.parse_args(argv)
@@ -579,6 +608,20 @@ def main(argv=None) -> int:
                         rep.reasons.append(f"drgn analysis failed: {e}")
                     rep.timings["dump_and_drgn"] = time.monotonic() - t2
                 triage(rep, first)
+                if args.decider == "model":
+                    import decider  # local import: only needed with --decider model
+                    t4 = time.monotonic()
+                    try:
+                        ans = decider.decide(asdict(rep), model=args.model or decider.DEFAULT_MODEL)
+                        rep.model = ans
+                        final = decider.gate(rep.verdict, ans["action"])
+                        if final != rep.verdict:
+                            rep.reasons.append(f"model vetoed the patch: {ans['reason']}")
+                            rep.verdict = final
+                    except Exception as e:  # no model, no veto: rules stand, say so
+                        rep.model = {"error": str(e)}
+                        rep.reasons.append(f"model unavailable, rules verdict stands: {e}")
+                    rep.timings["model"] = time.monotonic() - t4
             if args.patch and rep.verdict == "PATCH_CANDIDATE":
                 t3 = time.monotonic()
                 operate(gdb, rep)

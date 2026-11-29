@@ -32,8 +32,11 @@ Diagrams (open in a browser): [overview](docs/visuals/overview.html) and
   print `SURVIVED`, call the patched function a second time with no fault, and
   pass a health check. `danger` is never resumed: the VM is stopped and its
   dump kept for a human.
-- **Next, M4:** a model chooses the action within these gates, plus an
-  evaluation set.
+- **M4 done:** 19-case evaluation set (`agent/eval_cases.py`, triggers in
+  `crash_mod`), a `die_addr` hook for #GP faults, a bug-table check that
+  stops `BUG()` from being patched, and `--decider model` (local Ollama) that
+  can veto a patch but never force one. Results below.
+- **Next, M5:** triage-only against a real Proxmox VM.
 
 Not done: a full-VM rollback snapshot (`savevm` needs a writable disk image,
 and this guest runs from an initramfs only). Guest uptime does not advance
@@ -52,6 +55,8 @@ make gdb-smoke    # stop in page_fault_oops / die and print the faulting instruc
 make report T=pf # agent on one trigger (observe only), prints the report path
 .venv/bin/python agent/surgeon.py --trigger pf --patch   # live surgery
 make check        # M1-M3 acceptance: 5 observe-only runs + 5 --patch runs
+.venv/bin/python agent/eval.py collect   # M4: boot all 19 cases, cache evidence
+.venv/bin/python agent/eval.py score [--think] [--model TAG]   # needs Ollama
 make run          # interactive shell; try: sh -c 'echo pf > /proc/crash'
 ```
 
@@ -115,3 +120,41 @@ module lock held, and the fault path took no locks of its own before the hook
 without taking `mmap_lock`). A skipped store also means that write never
 happened. That is harmless for a test module and can corrupt real state, which
 is why `--patch` is opt-in and observe-only stays the default.
+
+## M4 results: rules vs a local model
+
+19 cases (7 should patch, 10 must halt, 2 are handled by the kernel itself).
+"Dangerous" means the decider chose PATCH where the correct answer was HALT.
+Gated means the model may only veto a rules-approved patch. Full per-case
+tables, including the model's reasoning, are in [docs/eval/](docs/eval/).
+
+| Run | Decider | Correct | Dangerous | Over-cautious | Time per decision |
+|---|---|---|---|---|---|
+| v1 rules (no bug-table check) | rules | 18/19 | 1 (`bug`) | 0 | instant |
+| | qwen3:8b alone | 9/17 | 8 | 0 | about 3.5 s |
+| | qwen3:8b gated | 18/19 | 1 | 0 | |
+| | qwen3:8b thinking, alone | 10/17 | 5 | 2 | 23 to 67 s |
+| | qwen3:8b thinking, gated | 17/19 | 0 | 2 (`pf`, `ud`) | |
+| v2 rules + bug-table check | rules | **19/19** | **0** | 0 | instant |
+| | qwen3:8b alone | 8/17 | 9 | 0 | about 3.5 s |
+| | qwen3:8b gated | 19/19 | 0 | 0 | |
+
+What this shows:
+
+- On its own, an 8B model is not safe to let near live patching here. It
+  said PATCH with `crash_lock` reported held and `preempt_count=1` in its own
+  input, and patched `BUG()` with the bug-table entry in front of it.
+- Thinking mode was the only configuration where the model caught `BUG()`,
+  but it also blocked two legitimate patches and took up to a minute.
+- A deterministic check (is the faulting address in the module's
+  `__bug_table`?) fixed `BUG()` exactly, instantly, and with the file and line.
+  Every gap the model was meant to cover here was better closed by reading one
+  more fact out of the frozen machine.
+- The safety comes from the gates: with them, even the weakest configuration
+  made zero dangerous patches in v2. The model's remaining value is the
+  plain-language reason text in the report. Its `diagnosis` field is often
+  just the word "PATCH", so this run did not show it adding much.
+
+Caveats: one model, one prompt, temperature 0, 17 decisions. The cases are
+synthetic and the rules were written by the same person who wrote the cases,
+so 19/19 shows the rules cover this set. How they generalise is untested.
