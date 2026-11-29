@@ -26,7 +26,7 @@ VECTORS = {0: "#DE divide error", 6: "#UD invalid opcode",
            13: "#GP general protection", 14: "#PF page fault"}
 TRIGGERS = {
     "de": "I64 temple_zero=0; 10/temple_zero;",
-    "ud": "U0 temple_ud(){asm{UD2; } };temple_ud();",
+    "ud": "U0 temple_ud(){asm{DU8 0x0F,0x0B; } };temple_ud();",
     "gp": "*0x0000800000000000(U8 *)=1;",
 }
 
@@ -84,8 +84,8 @@ class QMP:
                 self.execute("send-key", {"keys": [{"type": "qcode", "data": "shift"},
                                                      {"type": "qcode", "data": char.lower()}],
                                           "hold-time": 100})
-            elif char in "=;()*/+.-_<>\"{}:":
-                self.key({"=": "equal", ";": "semicolon", "(": "shift-9", ")": "shift-0",
+            elif char in "=;,()*/+.-_<>\"{}:":
+                self.key({"=": "equal", ";": "semicolon", ",": "comma", "(": "shift-9", ")": "shift-0",
                           "*": "shift-8", "/": "slash", "+": "shift-equal", ".": "dot",
                           "-": "minus", "_": "shift-minus", "<": "shift-comma",
                           ">": "shift-dot", "\"": "shift-apostrophe",
@@ -146,13 +146,15 @@ def wait_for_screen(qmp: QMP, pattern: str, out: Path, timeout: float = 180,
 
 
 def qemu_command(disk: Path, qmp_path: Path, gdb_port: int, iso: bool,
-                 boot_cd: bool = True) -> list[str]:
+                 boot_cd: bool = True, debugcon: Path | None = None) -> list[str]:
     args = ["qemu-system-x86_64", "-machine", "q35,accel=kvm",
             "-cpu", "host", "-smp", "2", "-m", "2G", "-vga", "std", "-display", "none",
             "-drive", f"if=none,id=hd,file={disk},format=qcow2",
             "-device", "ide-hd,drive=hd,bus=ide.0", "-rtc", "base=localtime",
             "-nic", "user,model=pcnet", "-monitor", "none",
             "-qmp", f"unix:{qmp_path},server=on,wait=off", "-gdb", f"tcp:127.0.0.1:{gdb_port}"]
+    if debugcon:
+        args += ["-debugcon", f"file:{debugcon}", "-global", "isa-debugcon.iobase=0xe9"]
     if iso:
         args += ["-cdrom", str(ISO), "-boot", "order=" + ("d" if boot_cd else "c")]
     return args
@@ -277,8 +279,12 @@ def run(trigger: str, out: Path) -> dict:
     base = out / f"{stamp}-{trigger}"
     with tempfile.TemporaryDirectory(prefix="temple-run-") as temp:
         qmp_path = Path(temp) / "qmp.sock"
+        debugcon_path = out / f"{stamp}-{trigger}.debugcon.log"
+        nonce = f"{random.getrandbits(32):08X}"
+        alive_token = f"OK{nonce}\n"
         gdb_port = free_port()
-        proc = subprocess.Popen(qemu_command(DISK, qmp_path, gdb_port, True, boot_cd=False),
+        proc = subprocess.Popen(qemu_command(DISK, qmp_path, gdb_port, True, boot_cd=False,
+                                             debugcon=debugcon_path),
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         qmp = QMP(qmp_path)
         gdb = None
@@ -335,24 +341,26 @@ def run(trigger: str, out: Path) -> dict:
             qmp.hmp(f"loadvm {SNAPSHOT}")
             gdb.cli("detach")
             time.sleep(2)
-            alive = 'PutS("aliveok");'
-            qmp.text(alive + "\n", interval=0.5)
+            alive = " ".join(f"OutU8(0xE9,{byte});" for byte in alive_token.encode())
+            qmp.text(f"U0 temple_alive(){{{alive}}};temple_alive();\n", interval=0.2)
             alive_path = base.with_suffix(".alive.png")
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                if debugcon_path.exists() and alive_token.encode() in debugcon_path.read_bytes():
+                    break
+                time.sleep(0.1)
+            output_verified = (debugcon_path.exists() and
+                               alive_token.encode() in debugcon_path.read_bytes())
             time.sleep(2)
             vm_status = qmp.execute("query-status")
             qmp.screenshot(alive_path)
             if vm_status.get("status") != "running":
                 raise RuntimeError(f"guest did not resume after rollback: {vm_status}")
-            crop = alive_path.with_name(alive_path.stem + "-console.png")
-            subprocess.run(["convert", str(alive_path), "-crop", "520x400+0+120", "+repage",
-                            str(crop)], check=True, capture_output=True)
-            ocr = subprocess.run(["tesseract", str(crop), "stdout", "--psm", "6"], check=True,
-                                 text=True, capture_output=True, timeout=15).stdout
-            output_visible = len(re.findall(r"aliveok", ocr, re.I)) >= 2
             evidence.update({"trigger": trigger, "trigger_code": TRIGGERS[trigger],
                              "breakpoints": {str(k): f"0x{v:x}" for k, v in handlers.items()},
                              "snapshot": SNAPSHOT, "rolled_back": True, "alive": True,
-                             "console_output_verified": output_visible,
+                             "alive_verified": output_verified, "alive_token": alive_token.rstrip(),
+                             "debugcon_log": str(debugcon_path),
                              "alive_qmp_status": vm_status,
                              "alive_screenshot": str(alive_path)})
             base.with_suffix(".json").write_text(json.dumps(evidence, indent=2) + "\n")
@@ -364,7 +372,7 @@ def run(trigger: str, out: Path) -> dict:
                      f"- Fault RIP: `0x{evidence['fault_rip']:x}`",
                      f"- Snapshot restored: `{SNAPSHOT}`",
                      f"- QEMU running after restore: `{evidence['alive']}`",
-                     f"- Recovery expression visible: `{evidence['console_output_verified']}`",
+                     f"- Alive token verified through debugcon: `{evidence['alive_verified']}`",
                      f"- Fault screenshot: `{evidence['fault_screenshot']}`",
                      f"- Alive screenshot: `{evidence['alive_screenshot']}`", "",
                      "## Registers", "", "```json", json.dumps(evidence["registers"], indent=2), "```", "",

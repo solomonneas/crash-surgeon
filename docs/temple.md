@@ -61,20 +61,21 @@ before the guest exception handler executes. The report includes the vector,
 error code (zero for exceptions without a CPU error-code frame), handler RIP,
 fault RIP recovered from the exception stack, general registers, instruction
 bytes decoded with Capstone, a JSON sidecar, and a fault screendump. It then
-issues `loadvm`, types `PutS("aliveok");`, and saves a second screenshot. The
-report records QMP's VM status and whether OCR sees the expression output. The
-current workstation restores to a running VM, but does not reliably show the
-output, so this evidence remains an open issue.
+issues `loadvm` and sends a HolyC function that writes `OK` plus a random
+per-run nonce and newline to QEMU's debugcon device at I/O port `0xE9` using
+`OutU8`. It waits up to 15 seconds for the exact bytes in the run's
+`.debugcon.log`. The alive screenshot remains human-readable evidence. OCR does
+not prove recovery output.
 
-The acceptance runner exercises two short guest-side ZealC/HolyC expressions:
+The acceptance runner exercises three short guest-side ZealC/HolyC expressions:
 
 - `de`: divide by a zero held in a variable, expected #DE.
+- `ud`: emit invalid opcode bytes `0x0F, 0x0B` with the assembler's `DU8` data
+  directive, expected #UD.
 - `gp`: write through a non-canonical address, expected #GP.
 
-The runner also has an experimental `ud` trigger that defines a function with
-an inline `UD2` instruction. The ZealOS interactive assembler rejects the
-current statement before execution, so #UD capture is not yet verified and is
-not part of `make temple-check`.
+`make temple-check` requires all three vectors to be caught, the snapshot to be
+restored, and the unique alive token to be found in debugcon.
 
 Reports and paired PNGs go under `build/reports/temple/`.
 
