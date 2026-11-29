@@ -39,11 +39,14 @@ Diagrams (open in a browser): [overview](docs/visuals/overview.html) and
 - **M5 done:** observe-only triage against a disposable Proxmox VM for `pf`,
   `danger`, and core-kernel `coremem` faults.
 - Proxmox runbook and reports: [docs/proxmox.md](docs/proxmox.md).
+- **TempleOS stretch track:** ZealOS guest fault capture and snapshot rollback: [docs/temple.md](docs/temple.md).
 
 Not done: a full-VM rollback snapshot (`savevm` needs a writable disk image,
 and this guest runs from an initramfs only). Guest uptime does not advance
 while the agent holds the VM, so "uptime kept counting" proves only that there
 was no reboot.
+
+- **TempleOS track status:** ZealOS #DE and #GP capture and rollback pass; visible post-restore output and the #UD HolyC trigger remain unresolved.
 
 ## Quick start
 
