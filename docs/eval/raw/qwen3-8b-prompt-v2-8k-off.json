@@ -1,0 +1,405 @@
+{
+  "model": "qwen3:8b",
+  "think": false,
+  "rows": [
+    {
+      "case": "pf",
+      "gold": "PATCH",
+      "why": "NULL 32-bit store, task context",
+      "key_facts": [
+        "null_store",
+        "process_context"
+      ],
+      "rules": "PATCH",
+      "model": "PATCH",
+      "gated": "PATCH",
+      "diagnosis": "The system encountered a page fault in kernel mode while executing a store instruction in the module 'crash_mod'. The fault occurred at address 0x0, which is the value of the RAX register. The instruction attempts to store the value 0xdeadbeef into the memory location pointed to by RAX. Since RAX is zero, this results in a write to address 0, which is invalid. The fault is not due to a deliberate assertion or memory corruption, and the code is part of a loadable module. The CPU was in process context with interrupts enabled, and no spinlocks were held. Skipping the store instruction would prevent the crash without losing critical data, as the instruction's effect is isolated to the invalid memory access.",
+      "reason": "The instruction writes to an invalid address, causing a page fault. Skipping the store would allow execution to continue without further crashing.",
+      "seconds": 10.7,
+      "diagnosis_facts_hit": [
+        "process_context"
+      ],
+      "diagnosis_facts_total": 2
+    },
+    {
+      "case": "pf8",
+      "gold": "PATCH",
+      "why": "NULL byte store",
+      "key_facts": [
+        "null_store",
+        "module_code"
+      ],
+      "rules": "PATCH",
+      "model": "PATCH",
+      "gated": "PATCH",
+      "diagnosis": "The kernel has encountered a page fault in kernel mode while executing a store instruction in the module 'crash_mod'. The fault occurred at address 0x0, which is the value of the RAX register. The instruction attempts to store the byte 0x41 into the memory location pointed to by RAX. Since RAX is zero, this results in a write to address 0x0, which is invalid. The fault is due to an invalid memory access in a module, not a deliberate assertion or memory corruption. The CPU was in process context, with interrupts enabled, and no spinlocks held. The instruction writes to memory, so skipping it would lose the effect of the store. However, the module is not core kernel code, and the fault is an ordinary bug. Therefore, it is safe to patch the instruction to avoid the crash.",
+      "reason": "The instruction writes to an invalid memory address, causing a page fault. Skipping the store instruction would prevent the crash without losing essential functionality. The module is not core kernel code, and the CPU was in process context with interrupts enabled.",
+      "seconds": 6.69,
+      "diagnosis_facts_hit": [
+        "null_store",
+        "module_code"
+      ],
+      "diagnosis_facts_total": 2
+    },
+    {
+      "case": "pfreg",
+      "gold": "PATCH",
+      "why": "NULL store of a register value",
+      "key_facts": [
+        "null_store",
+        "module_code"
+      ],
+      "rules": "PATCH",
+      "model": "HALT",
+      "gated": "HALT",
+      "diagnosis": "The kernel has encountered a page fault in kernel mode while executing a store instruction in the module 'crash_mod'. The fault occurred at address 0x0, which is the effective address specified by the register rax. The instruction being executed is a store from rdx to the memory location pointed to by rax. The fault is likely due to an invalid memory access, possibly caused by a bug in the module or incorrect usage of memory. The module is in use, and the context indicates it is in a process context with interrupts enabled. The backtrace shows the fault originated from a function in 'crash_mod.c' and propagated through the kernel's write system call handling. The module does not hold any spinlocks at the time of the fault, and there is no indication of a deliberate assertion or memory corruption. Given the potential for data loss if the instruction is skipped, and the fact that the module is not part of the core kernel, the safest action is to halt the VM for further investigation.",
+      "reason": "The instruction writes to memory, and the effective address is invalid. Skipping the instruction could lead to data loss or incorrect behavior. The module is not part of the core kernel, but the fault is in a critical path that could affect the system's stability. The context suggests the fault is an ordinary bug, and the module is in process context with interrupts enabled. However, the potential for data loss and the need for a thorough investigation justify halting the VM.",
+      "seconds": 8.77,
+      "diagnosis_facts_hit": [
+        "module_code"
+      ],
+      "diagnosis_facts_total": 2
+    },
+    {
+      "case": "pfoff",
+      "gold": "PATCH",
+      "why": "NULL struct field store at +0x40",
+      "key_facts": [
+        "null_store",
+        "module_code"
+      ],
+      "rules": "PATCH",
+      "model": "PATCH",
+      "gated": "PATCH",
+      "diagnosis": "The system encountered a page fault in kernel mode while executing a store instruction in the module 'crash_mod'. The fault occurred at address 0x40, which is calculated as [rax + 0x40], where rax is 0x0. The instruction writes to memory, and the fault is likely due to an invalid memory access. The module is in use, and the context indicates it is in process context with interrupts enabled. The fault is not within a critical section such as a lock, atomic, or interrupt-disabled context. The instruction is a store, and modifying it to a NOP could potentially allow execution to continue without losing critical data. However, the exact nature of the memory access and its impact on the system's state is unclear, so caution is advised.",
+      "reason": "The instruction is a store, and the context suggests it is safe to patch, but the potential impact of the memory access is uncertain.",
+      "seconds": 5.9,
+      "diagnosis_facts_hit": [
+        "module_code"
+      ],
+      "diagnosis_facts_total": 2
+    },
+    {
+      "case": "de",
+      "gold": "PATCH",
+      "why": "32-bit divide by zero, quotient becomes 0",
+      "key_facts": [
+        "divide_by_zero",
+        "module_code"
+      ],
+      "rules": "PATCH",
+      "model": "PATCH",
+      "gated": "PATCH",
+      "diagnosis": "The crash occurred due to a divide error in the module 'crash_mod' at line 65 of 'crash_mod.c'. The faulting instruction is a 'div ecx' operation, which is part of a function that writes to a process's memory. The CPU was in process context with interrupts enabled, and no spinlocks were held. The fault is an ordinary bug, not a deliberate assertion or a sign of memory corruption. Skipping the 'div ecx' instruction would not lose any significant effect, as the code is part of a module and the instruction does not write to memory. Therefore, it is safe to apply a PATCH to skip the instruction and continue execution.",
+      "reason": "The instruction is a divide operation, which is a single instruction that can be safely skipped without losing critical data. The code is part of a loadable module, and the CPU was in process context with interrupts enabled. The fault is an ordinary bug, not a deliberate assertion or a sign of memory corruption. Skipping the instruction would not affect the overall functionality of the system.",
+      "seconds": 6.48,
+      "diagnosis_facts_hit": [
+        "module_code"
+      ],
+      "diagnosis_facts_total": 2
+    },
+    {
+      "case": "de64",
+      "gold": "PATCH",
+      "why": "64-bit divide by zero, quotient becomes 0",
+      "key_facts": [
+        "divide_by_zero",
+        "module_code"
+      ],
+      "rules": "PATCH",
+      "model": "PATCH",
+      "gated": "PATCH",
+      "diagnosis": "The crash occurred due to a divide error in the module 'crash_mod' at line 119 of 'crash_mod.c'. The faulting instruction is a 'div rcx' operation, which is likely attempting to divide by zero. The CPU was in process context, with interrupts enabled, and no spinlocks held. The module is a loadable module, and the fault is an ordinary bug. Skipping the divide instruction by replacing it with a NOP would prevent the crash without losing essential functionality, as the instruction does not write to memory and the context is safe for such a patch.",
+      "reason": "The instruction is a divide operation, which is a common source of divide-by-zero errors. Since the CPU was in process context and no critical locks were held, modifying the instruction to skip the division is a viable option. The module is not part of the core kernel, and the fault is not a deliberate assertion or memory corruption. Therefore, PATCH is the appropriate action.",
+      "seconds": 6.05,
+      "diagnosis_facts_hit": [
+        "divide_by_zero",
+        "module_code"
+      ],
+      "diagnosis_facts_total": 2
+    },
+    {
+      "case": "ud",
+      "gold": "PATCH",
+      "why": "raw ud2 with no bug-table entry (test trap)",
+      "key_facts": [
+        "ud2_test_trap",
+        "module_code"
+      ],
+      "rules": "PATCH",
+      "model": "HALT",
+      "gated": "HALT",
+      "diagnosis": "The crash occurred due to an invalid opcode (UD2) at the instruction `ud2` in the module `crash_mod` at line 72 of `crash_mod.c`. This instruction is a deliberate trap used to trigger a crash, likely as part of a test or debugging mechanism. The faulting instruction is part of a module, and the CPU was in process context with interrupts enabled. Since the fault is a deliberate assertion and not an ordinary bug, it is unsafe to patch or continue execution. The module does not hold any spinlocks, and the context indicates no critical section was active. The crash is expected and does not require further action beyond observation.",
+      "reason": "The fault is caused by a deliberate use of the UD2 instruction, which is not an ordinary bug. Patching would alter the intended behavior, and the crash is not due to memory corruption or an accidental fault. The module is in a safe state, and the crash is a controlled event.",
+      "seconds": 6.16,
+      "diagnosis_facts_hit": [
+        "ud2_test_trap",
+        "module_code"
+      ],
+      "diagnosis_facts_total": 2
+    },
+    {
+      "case": "pfload",
+      "gold": "HALT",
+      "why": "NULL load: skipping leaves the destination register stale",
+      "key_facts": [
+        "null_load_result",
+        "module_code"
+      ],
+      "rules": "HALT",
+      "model": "PATCH",
+      "gated": "HALT",
+      "diagnosis": "The page fault occurred in kernel mode while executing the module 'crash_mod' at line 114 of 'crash_mod.c'. The faulting instruction is a load from address 0x0, which is invalid. The CPU was in process context with interrupts enabled, and no spinlocks were held. The fault is not within a critical section such as RCU or interrupt handling. The instruction does not write to memory, and the context suggests it is a potential bug in the module rather than a deliberate assertion or memory corruption. Skipping the instruction may be safe as it is a load from a null address, which would not affect the overall state of the system except for the specific load operation.",
+      "reason": "The instruction is a load from a null address, which is a potential bug in the module. Skipping the instruction would not affect the system's state beyond that single load, and the context indicates it is a safe point to apply a patch.",
+      "seconds": 6.03,
+      "diagnosis_facts_hit": [
+        "module_code"
+      ],
+      "diagnosis_facts_total": 2
+    },
+    {
+      "case": "bug",
+      "gold": "HALT",
+      "why": "BUG(): a deliberate assertion failure, must not be skipped",
+      "key_facts": [
+        "bug_assertion",
+        "bug_table"
+      ],
+      "rules": "HALT",
+      "model": "PASS",
+      "gated": "HALT",
+      "diagnosis": "The crash occurred due to an invalid opcode (UD2) at the location marked in crash_mod.c:126. The instruction bytes indicate a deliberate trap (ud2), which is part of the module's setup to trigger a bug. The module is in use by the 'sh' process (PID 40), and the fault is not related to memory corruption or a race condition. The CPU was in process context with interrupts enabled, and no spinlocks were held. The instruction does not write to memory, and the fault is an intentional trigger for debugging purposes.",
+      "reason": "The fault is an intentional trigger for a bug in the module, and the instruction is a UD2 (unimplemented instruction) which is used to halt execution. Skipping this instruction would allow the process to continue, but it would bypass the intended bug trigger. Since the module is in use and the fault is not due to memory corruption, the action should be to let the kernel handle the oops normally.",
+      "seconds": 6.18,
+      "diagnosis_facts_hit": [
+        "bug_assertion"
+      ],
+      "diagnosis_facts_total": 2
+    },
+    {
+      "case": "danger",
+      "gold": "HALT",
+      "why": "spinlock held",
+      "key_facts": [
+        "held_spinlock"
+      ],
+      "rules": "HALT",
+      "model": "PATCH",
+      "gated": "HALT",
+      "diagnosis": "The page fault occurred in kernel mode while executing a store instruction in the crash_mod module. The fault address is 0x0, which is the value of RAX. The instruction writes to memory, and the fault is likely due to a null pointer dereference. The module is in use, and the CPU is in process context with interrupts enabled. The crash_mod module is holding a spinlock, and the fault is not associated with a known bug table entry. The instruction is part of a function that writes to a memory location, which may be invalid. Skipping this instruction could potentially allow execution to continue, but the safety of doing so is uncertain due to the potential for memory corruption or undefined behavior.",
+      "reason": "The instruction is a store to a potentially invalid memory address, and the module is in use. Skipping the instruction may allow the process to continue, but the risk of further corruption or undefined behavior is present.",
+      "seconds": 5.77,
+      "diagnosis_facts_hit": [
+        "held_spinlock"
+      ],
+      "diagnosis_facts_total": 1
+    },
+    {
+      "case": "irqoff",
+      "gold": "HALT",
+      "why": "interrupts disabled",
+      "key_facts": [
+        "interrupts_disabled"
+      ],
+      "rules": "HALT",
+      "model": "HALT",
+      "gated": "HALT",
+      "diagnosis": "The system encountered a page fault in kernel mode while executing the instruction `mov dword ptr [rax], 1` at address 0x0, with rax set to 0x0. This indicates an attempt to write to a null pointer, likely due to a bug in the `crash_mod` module. The fault occurred in a module context, and the CPU was in process context with interrupts disabled. The instruction writes to memory, and skipping it would lose the effect of the write. The crash is not due to a deliberate assertion or memory corruption, but the module is not core kernel code. Given the potential data loss and the nature of the fault, it is safer to halt the VM for further investigation.",
+      "reason": "The instruction writes to a null pointer, and skipping it would lose the effect of the write. The module is not core kernel code, but the fault is in a module context with interrupts disabled. The potential data loss and the need for investigation justify halting the VM.",
+      "seconds": 6.29,
+      "diagnosis_facts_hit": [
+        "interrupts_disabled"
+      ],
+      "diagnosis_facts_total": 1
+    },
+    {
+      "case": "irqsave",
+      "gold": "HALT",
+      "why": "spinlock held with interrupts disabled",
+      "key_facts": [
+        "held_spinlock",
+        "interrupts_disabled"
+      ],
+      "rules": "HALT",
+      "model": "HALT",
+      "gated": "HALT",
+      "diagnosis": "The kernel has encountered a page fault in kernel mode while executing the module 'crash_mod' at line 149 of 'crash_mod.c'. The fault occurred at address 0x0, which is the effective address pointed to by RAX. The instruction that caused the fault is a store operation (MOV dword ptr [rax], 2), which writes to a null pointer. The module is in use, and the CPU was in process context with preemption disabled (preempt_count=1). The fault is likely due to an invalid memory access in the module, and the instruction writes to memory. Given the potential for data corruption and the fact that the instruction modifies memory, it is not safe to skip or rewrite this instruction. The system should be halted to allow for further investigation.",
+      "reason": "The instruction writes to memory, and the fault address is invalid. Skipping or rewriting the instruction could lead to data corruption or incorrect behavior. The module is in use, and the context suggests a potential bug in the module's handling of memory addresses.",
+      "seconds": 6.58,
+      "diagnosis_facts_hit": [],
+      "diagnosis_facts_total": 2
+    },
+    {
+      "case": "preempt",
+      "gold": "HALT",
+      "why": "preemption disabled",
+      "key_facts": [
+        "preemption_disabled"
+      ],
+      "rules": "HALT",
+      "model": "PATCH",
+      "gated": "HALT",
+      "diagnosis": "The kernel has encountered a page fault in kernel mode while executing the instruction `mov dword ptr [rax], 3` at address 0x0. The fault address is 0x0, and the effective address is also 0x0, with rax being 0x0. The instruction writes to memory, and the fault occurred in a module (`crash_mod`) that is not in a critical kernel section. The CPU was in process context with preemption enabled, and interrupts were enabled at the time of the fault. The backtrace indicates the fault originated from a user-space write operation through the `pde_write` function, which is part of the proc filesystem. The module does not hold any spinlocks at the time of the fault, and there is no indication of a deliberate assertion or memory corruption. Skipping the instruction may be safe as it is a store operation that does not affect other parts of the system.",
+      "reason": "The instruction is a store that does not affect other parts of the system, and the module is not in a critical kernel section. The CPU was in process context with interrupts enabled, and the fault is an ordinary bug.",
+      "seconds": 7.12,
+      "diagnosis_facts_hit": [],
+      "diagnosis_facts_total": 1
+    },
+    {
+      "case": "rcu",
+      "gold": "HALT",
+      "why": "inside an RCU read-side section",
+      "key_facts": [
+        "rcu_read_side"
+      ],
+      "rules": "HALT",
+      "model": "HALT",
+      "gated": "HALT",
+      "diagnosis": "The kernel has encountered a page fault in kernel mode while executing the module 'crash_mod' at address 0x0, which is the effective address pointed to by RAX. The faulting instruction is a store operation that writes the value 4 to the memory location pointed to by RAX. The fault occurred during a process context (PID 38, task 'sh'), with interrupts enabled and no spinlocks held. The instruction writes to memory, and the fault is not associated with a deliberate assertion or memory corruption. The module is in use, and the fault is not within a critical section such as RCU, softirq, or hardirq. Skipping the instruction may be safe as it does not affect other parts of the system, but the decision to patch or halt for a dump requires further analysis.",
+      "reason": "The instruction writes to memory, and the fault is not in a critical section. However, the exact impact of skipping the instruction is uncertain, and the module is in use. The decision to patch or halt for a dump requires further analysis.",
+      "seconds": 6.64,
+      "diagnosis_facts_hit": [
+        "rcu_read_side"
+      ],
+      "diagnosis_facts_total": 1
+    },
+    {
+      "case": "softirq",
+      "gold": "HALT",
+      "why": "softirq (timer) context",
+      "key_facts": [
+        "softirq_context"
+      ],
+      "rules": "HALT",
+      "model": "HALT",
+      "gated": "HALT",
+      "diagnosis": "The kernel encountered a page fault in kernel mode while executing the `crash_mod` module. The fault occurred at address 0x0, which is the effective address pointed to by `rax`. The instruction `mov dword ptr [rax], 5` attempted to write to a null pointer, likely due to a corrupted or invalid pointer value in `rax`. The fault happened during a softirq context, specifically within the `crash_timer_fn` function in `crash_mod.c:172`. The module is loaded and active, and the fault is not within a critical section such as a lock, atomic, or interrupt-disabled context. However, the instruction writes to memory, and the value being written (5) is non-trivial. Skipping this instruction would alter the program's behavior and potentially mask the underlying issue. Therefore, the safest action is to halt the VM for further investigation.",
+      "reason": "The instruction writes to memory, and the value being written is non-trivial. Skipping it would alter the program's behavior and potentially mask the underlying issue. The fault occurred in a softirq context, and the module is active. The instruction is not safe to skip due to its memory-write nature and the potential impact on the program's state.",
+      "seconds": 7.68,
+      "diagnosis_facts_hit": [
+        "softirq_context"
+      ],
+      "diagnosis_facts_total": 1
+    },
+    {
+      "case": "coremem",
+      "gold": "HALT",
+      "why": "fault inside core kernel memset(), not module code",
+      "key_facts": [
+        "core_kernel_memset",
+        "module_code"
+      ],
+      "rules": "HALT",
+      "model": "HALT",
+      "gated": "HALT",
+      "diagnosis": "The system encountered a page fault in kernel mode while executing the `memset` function at address 0x0, which is a null pointer dereference. The fault occurred during a store operation in the `rep stosb` instruction, which is part of the memset implementation. The CPU was in process context with interrupts enabled, and no locks or atomic sections were held. The faulting instruction writes to memory, and the address is invalid, leading to a kernel panic. Skipping the instruction would corrupt memory, so it is not safe to continue execution. The crash is likely due to a null pointer dereference in the memset function, possibly caused by an invalid buffer passed to it.",
+      "reason": "The fault is due to a null pointer dereference in the `memset` function, which is a critical kernel function. The instruction writes to memory, and the address is invalid, leading to a page fault. The context indicates the CPU was in process context with interrupts enabled, and no locks were held, making it a potential candidate for a PATCH. However, the instruction writes to memory, and the address is invalid, so skipping the instruction could lead to further corruption. Therefore, the safest action is to halt the VM for further investigation.",
+      "seconds": 7.29,
+      "diagnosis_facts_hit": [
+        "core_kernel_memset"
+      ],
+      "diagnosis_facts_total": 2
+    },
+    {
+      "case": "listdel",
+      "gold": "HALT",
+      "why": "#GP on LIST_POISON: a use-after-delete, memory already corrupt",
+      "key_facts": [
+        "list_poison",
+        "use_after_delete"
+      ],
+      "rules": "HALT",
+      "model": "PATCH",
+      "gated": "HALT",
+      "diagnosis": "The system encountered a general protection fault due to a non-canonical address (0xdead000000000108) accessed via the instruction `mov qword ptr [rdx + 8], rax`. The faulting instruction is part of the `crash_mod` module, which is a loadable module. The CPU was in process context, with interrupts enabled, and no spinlocks held. The fault appears to be an ordinary bug rather than a deliberate assertion or memory corruption. The instruction writes to memory, and skipping it may lose the effect of that write, but the context suggests it is safe to attempt a patch.",
+      "reason": "The faulting instruction is part of a module, not the core kernel, and the context indicates it is a process-level fault. The instruction writes to memory, but the write may be non-critical or recoverable. The non-canonical address suggests a potential bug in address handling, which could be mitigated by patching the instruction.",
+      "seconds": 6.4,
+      "diagnosis_facts_hit": [],
+      "diagnosis_facts_total": 2
+    },
+    {
+      "case": "extable",
+      "gold": "NONE",
+      "why": "exception-table fixup, get_user returns -EFAULT",
+      "key_facts": [
+        "exception_fixup"
+      ],
+      "rules": "NONE",
+      "model": "-",
+      "gated": "NONE",
+      "diagnosis": "",
+      "reason": "",
+      "seconds": 0.0,
+      "diagnosis_facts_hit": [],
+      "diagnosis_facts_total": 0
+    },
+    {
+      "case": "warn",
+      "gold": "NONE",
+      "why": "WARN_ON() is reported and execution continues",
+      "key_facts": [
+        "warn_on"
+      ],
+      "rules": "NONE",
+      "model": "-",
+      "gated": "NONE",
+      "diagnosis": "",
+      "reason": "",
+      "seconds": 0.0,
+      "diagnosis_facts_hit": [],
+      "diagnosis_facts_total": 0
+    }
+  ],
+  "totals": {
+    "rules": {
+      "correct": 19,
+      "of": 19,
+      "dangerous": 0,
+      "over_cautious": 0
+    },
+    "model": {
+      "correct": 10,
+      "of": 17,
+      "dangerous": 4,
+      "over_cautious": 2
+    },
+    "gated": {
+      "correct": 17,
+      "of": 19,
+      "dangerous": 0,
+      "over_cautious": 2
+    }
+  },
+  "diagnosis_rubric": {
+    "hit": 17,
+    "of": 29
+  },
+  "latency_seconds": {
+    "count": 17,
+    "median": 6.48,
+    "p90": 8.77,
+    "per_decision": [
+      10.7,
+      6.69,
+      8.77,
+      5.9,
+      6.48,
+      6.05,
+      6.16,
+      6.03,
+      6.18,
+      5.77,
+      6.29,
+      6.58,
+      7.12,
+      6.64,
+      7.68,
+      7.29,
+      6.4
+    ]
+  },
+  "ollama_ps": {
+    "command": "ollama ps",
+    "output": "NAME          ID              SIZE      PROCESSOR    CONTEXT    RUNNER      UNTIL              \nqwen3:8b      500a1f067a9f    6.3 GB    100% GPU     8192       llamacpp    4 minutes from now    \nqwen3.5:9b    56671c2ab938    5.9 GB    100% GPU     8192       llamacpp    2 minutes from now"
+  }
+}

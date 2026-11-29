@@ -1,0 +1,22 @@
+{
+  "model": "gemma4:12b",
+  "think": true,
+  "status": "failed_no_parseable_decisions",
+  "attempts": [
+    {
+      "num_ctx": 8192,
+      "result": "Ollama filled context and returned empty/non-JSON message.content; eval failed JSON decoding",
+      "server_log": "n_tokens=8191, truncated=1",
+      "brigade_receipt": "20261129-142303-work-verify-184358"
+    },
+    {
+      "num_ctx": 16384,
+      "result": "Ollama filled context and returned empty/non-JSON message.content; eval failed JSON decoding",
+      "server_log": "n_tokens=16383, truncated=1",
+      "brigade_receipt": "20261129-142920-work-verify-520e0c"
+    }
+  ],
+  "temperature": 0,
+  "seed": 0,
+  "score": null
+}

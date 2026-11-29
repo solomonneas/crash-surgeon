@@ -32,17 +32,25 @@ the fault is an ordinary bug, not a deliberate assertion or a sign that memory
 is already corrupt. A load whose result is then used is not safe to skip.
 If any doubt remains, choose HALT_FOR_DUMP.
 
-Reply with JSON only."""
+Write the diagnosis first in factual plain language. Never use an action token
+such as PATCH by itself as the diagnosis. Reply with JSON only."""
 
 SCHEMA = {
     "type": "object",
     "properties": {
-        "diagnosis": {"type": "string", "description": "one or two sentences: what went wrong"},
-        "action": {"type": "string", "enum": list(ACTIONS)},
-        "reason": {"type": "string", "description": "why this action is safe or necessary"},
+        "diagnosis": {"type": "string", "description": "one or two factual sentences naming the failed operation and immediate failure mechanism; do not write an action label alone"},
+        "reason": {"type": "string", "description": "cite evidence from the input and explain why the selected action is safe or necessary"},
+        "action": {"type": "string", "enum": list(ACTIONS), "description": "the selected action"},
     },
-    "required": ["diagnosis", "action", "reason"],
+    "required": ["diagnosis", "reason", "action"],
 }
+
+
+def request_options(num_ctx: int | None = None) -> dict:
+    options = {"temperature": 0, "seed": 0}
+    if num_ctx is not None:
+        options["num_ctx"] = num_ctx
+    return options
 
 
 def evidence(rep: dict) -> dict:
@@ -68,13 +76,14 @@ def evidence(rep: dict) -> dict:
     }
 
 
-def decide(rep: dict, model: str = DEFAULT_MODEL, think: bool = False, timeout: float = 300) -> dict:
+def decide(rep: dict, model: str = DEFAULT_MODEL, think: bool = False, timeout: float = 300,
+           num_ctx: int | None = None) -> dict:
     body = {
         "model": model,
         "stream": False,
         "think": think,
         "format": SCHEMA,
-        "options": {"temperature": 0, "seed": 0},
+        "options": request_options(num_ctx),
         "messages": [
             {"role": "system", "content": SYSTEM},
             {"role": "user", "content": json.dumps(evidence(rep), indent=1, default=str)},

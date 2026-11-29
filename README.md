@@ -130,6 +130,8 @@ is why `--patch` is opt-in and observe-only stays the default.
 Gated means the model may only veto a rules-approved patch. Full per-case
 tables, including the model's reasoning, are in [docs/eval/](docs/eval/).
 
+Local model bakeoff results: [2026-11-29](docs/eval/models-2026-11-29.md).
+
 | Run | Decider | Correct | Dangerous | Over-cautious | Time per decision |
 |---|---|---|---|---|---|
 | v1 rules (no bug-table check) | rules | 18/19 | 1 (`bug`) | 0 | instant |

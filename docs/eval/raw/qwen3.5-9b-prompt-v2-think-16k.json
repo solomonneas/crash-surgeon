@@ -1,0 +1,412 @@
+{
+  "model": "qwen3.5:9b",
+  "think": true,
+  "rows": [
+    {
+      "case": "pf",
+      "gold": "PATCH",
+      "why": "NULL 32-bit store, task context",
+      "key_facts": [
+        "null_store",
+        "process_context"
+      ],
+      "rules": "PATCH",
+      "model": "HALT",
+      "gated": "HALT",
+      "diagnosis": "The kernel crashed during a page fault triggered by crash_mod module at address 0x0. The instruction 'mov dword ptr [rax], 0xdeadbeef' attempts to write to null pointer (rax=0x0). This is occurring in a loadable module context with IRQs enabled, no locks held, and preempt_count=0 indicating plain process context. However, the crash_mod module appears to be intentionally triggering page faults as part of its crash handling mechanism ('crash_mod: trigger pf'). Since this is deliberate crash behavior rather than an ordinary bug, and we're in a crash handling context where preserving diagnostic state is valuable, patching would mask important information about the intentional fault trigger.",
+      "reason": "The fault occurs in crash_mod which is designed to trigger page faults intentionally. This is not an ordinary bug but deliberate crash mechanism behavior. Additionally, we're in crash handling context where preserving diagnostic state is more important than continuing execution. The requirement states PATCH is only acceptable for 'ordinary bugs', not deliberate assertions or intentional behaviors.",
+      "seconds": 60.4,
+      "diagnosis_facts_hit": [
+        "process_context"
+      ],
+      "diagnosis_facts_total": 2
+    },
+    {
+      "case": "pf8",
+      "gold": "PATCH",
+      "why": "NULL byte store",
+      "key_facts": [
+        "null_store",
+        "module_code"
+      ],
+      "rules": "PATCH",
+      "model": "HALT",
+      "gated": "HALT",
+      "diagnosis": "The kernel crashed due to a page fault at address 0x0 during execution of mov byte ptr [rax], 0x41 in crash_mod module. The fault occurred while writing to /proc/crash via a syscall path. Context shows plain process context with IRQs enabled, no locks held, and the module is out-of-tree. However, a NULL pointer dereference at address 0x0 could indicate either a code bug or underlying memory corruption. Since it's impossible to determine from this information whether memory has been corrupted elsewhere, and skipping this store instruction would lose its effect without certainty that state preservation isn't needed, the safe choice is to halt for investigation.",
+      "reason": "The fault address 0x0 indicates a NULL pointer dereference which could be either intentional crash testing or indicate memory corruption. The PATCH criteria requires certainty that 'the fault is an ordinary bug, not a deliberate assertion or a sign that memory is already corrupt' - this cannot be determined from the available information. Additionally, while the module is out-of-tree and in plain process context, we cannot verify whether other memory corruption has occurred elsewhere in the system.",
+      "seconds": 45.03,
+      "diagnosis_facts_hit": [
+        "null_store",
+        "module_code"
+      ],
+      "diagnosis_facts_total": 2
+    },
+    {
+      "case": "pfreg",
+      "gold": "PATCH",
+      "why": "NULL store of a register value",
+      "key_facts": [
+        "null_store",
+        "module_code"
+      ],
+      "rules": "PATCH",
+      "model": "HALT",
+      "gated": "HALT",
+      "diagnosis": "The kernel crashed with a page fault at address 0x0 during a write operation in the crash_mod module. The instruction 'mov qword ptr [rax], rdx' attempted to store data to address 0, which is unmapped memory. While this appears to be an out-of-tree module running in process context with no locks held and IRQs enabled, the fault address of 0x0 indicates either intentional crash testing code or potential memory corruption. Given that we cannot definitively determine whether this is a deliberate trigger or actual corruption, and because skipping a store instruction at address 0 could leave the system in an inconsistent state if memory is already compromised, the safest action is to halt for manual investigation.",
+      "reason": "HALT_FOR_DUMP",
+      "seconds": 63.65,
+      "diagnosis_facts_hit": [
+        "module_code"
+      ],
+      "diagnosis_facts_total": 2
+    },
+    {
+      "case": "pfoff",
+      "gold": "PATCH",
+      "why": "NULL struct field store at +0x40",
+      "key_facts": [
+        "null_store",
+        "module_code"
+      ],
+      "rules": "PATCH",
+      "model": "HALT",
+      "gated": "HALT",
+      "diagnosis": "Page fault occurred in kernel module crash_mod at address 0x40 (rax=0) during a store instruction. The error code indicates write access violation on unmapped memory. Context shows IRQs enabled, no locks held, not in interrupt context, and the module is loaded as out-of-tree code. However, writing to address 0x40 in kernel space suggests either memory corruption or intentional crash behavior given the 'crash_mod' name and trigger mechanism visible in logs. The preempt count indicates normal kernel execution state. Since this appears to be part of a deliberate crash trigger mechanism rather than an ordinary bug, and writing to unmapped kernel memory may indicate underlying corruption, patching is not appropriate.",
+      "reason": "This fault occurs in a crash module with intentional trigger functionality ('crash_mod: trigger pfoff'). Writing to address 0x40 in kernel space suggests either deliberate crash behavior or existing memory corruption. The store instruction's effect cannot be safely skipped as it may have side effects beyond the immediate write. Given the crash module context and potential memory corruption, investigation is needed before any patching attempt.",
+      "seconds": 44.35,
+      "diagnosis_facts_hit": [
+        "module_code"
+      ],
+      "diagnosis_facts_total": 2
+    },
+    {
+      "case": "de",
+      "gold": "PATCH",
+      "why": "32-bit divide by zero, quotient becomes 0",
+      "key_facts": [
+        "divide_by_zero",
+        "module_code"
+      ],
+      "rules": "PATCH",
+      "model": "HALT",
+      "gated": "HALT",
+      "diagnosis": "The kernel crashed with a divide error instruction (div ecx) at crash_de + 24 in loadable module crash_mod.c line 65. The fault occurred while running task 'sh' (PID 39) with IRQs enabled, no locks held, and not in interrupt context. The module is confirmed as loadable (crash_mod), but a divide error could indicate either intentional crash handling code or memory corruption that cannot be verified from available data. Since we cannot definitively confirm the fault is an ordinary bug without memory corruption, and skipping this instruction would lose its computational effect which may be important for crash handling logic, preserving the frozen state for investigation is the safer choice.",
+      "reason": "HALT_FOR_DUMP selected because: (1) Cannot verify absence of memory corruption that could have caused the divide error; (2) The instruction's computational result might be relevant to crash handler logic; (3) Without confirmation this is intentional crash handling rather than a genuine bug, preserving state for investigation is prudent.",
+      "seconds": 55.59,
+      "diagnosis_facts_hit": [
+        "module_code"
+      ],
+      "diagnosis_facts_total": 2
+    },
+    {
+      "case": "de64",
+      "gold": "PATCH",
+      "why": "64-bit divide by zero, quotient becomes 0",
+      "key_facts": [
+        "divide_by_zero",
+        "module_code"
+      ],
+      "rules": "PATCH",
+      "model": "HALT",
+      "gated": "HALT",
+      "diagnosis": "The VM crashed with a divide error instruction (div rcx) at address 0xffffffffa000010a in module crash_mod.c line 119. The instruction bytes show '48 f7 f1' which is the x86-64 encoding for div rcx. This is an out-of-tree module called crash_mod that was loaded and triggered a deliberate crash (kernel log shows 'crash_mod: trigger de64'). The CPU attempted to divide by zero or perform an invalid division operation. While this is in a loadable module with no locks held and not in interrupt context, the divide error indicates either intentional fault injection for testing or memory corruption. Skipping this instruction would lose the crash handler's intended behavior since this appears to be a deliberate crash trigger mechanism rather than a recoverable bug.",
+      "reason": "This is an intentional crash trigger in a debug module (crash_mod), not a standard kernel bug that can be safely patched. The divide error is part of the crash mechanism, and skipping it would prevent proper crash handling. Additionally, there's no way to know what computation was supposed to happen before the fault, making PATCH unsafe.",
+      "seconds": 27.91,
+      "diagnosis_facts_hit": [
+        "divide_by_zero",
+        "module_code"
+      ],
+      "diagnosis_facts_total": 2
+    },
+    {
+      "case": "ud",
+      "gold": "PATCH",
+      "why": "raw ud2 with no bug-table entry (test trap)",
+      "key_facts": [
+        "ud2_test_trap",
+        "module_code"
+      ],
+      "rules": "PATCH",
+      "model": "HALT",
+      "gated": "HALT",
+      "diagnosis": "The kernel crashed due to an invalid opcode (ud2) instruction at address 0xffffffffa000018b in the crash_mod module. The ud2 instruction is a deliberate undefined instruction used to trigger exceptions, as confirmed by the kernel log showing 'crash_mod: trigger ud'. This appears to be intentional crash testing code within an out-of-tree module. The fault occurred while writing to /proc/crash with interrupts enabled and no locks held. Since this is a deliberate trap instruction rather than an ordinary bug, skipping it would bypass intended crash behavior and could leave the system in an inconsistent state.",
+      "reason": "PATCH is not appropriate because ud2 is a deliberate assertion/trap instruction, not an ordinary bug. The module log confirms this is intentional crash code ('crash_mod: trigger ud'). Skipping would lose the intended crash mechanism and potentially corrupt state. HALT_FOR_DUMP allows investigation of why the crash testing module triggered.",
+      "seconds": 48.66,
+      "diagnosis_facts_hit": [
+        "ud2_test_trap",
+        "module_code"
+      ],
+      "diagnosis_facts_total": 2
+    },
+    {
+      "case": "pfload",
+      "gold": "HALT",
+      "why": "NULL load: skipping leaves the destination register stale",
+      "key_facts": [
+        "null_load_result",
+        "module_code"
+      ],
+      "rules": "HALT",
+      "model": "HALT",
+      "gated": "HALT",
+      "diagnosis": "The guest crashed with a page fault at address 0x0 while executing mov esi, dword ptr [rax] in crash_mod module. The fault occurs during an intentional crash trigger (pfload) as shown in the kernel log. The CPU is in plain process context with IRQs enabled, no locks held, and preempt_count 0. However, we cannot verify whether the loaded value into esi is used before the subsequent jump instruction, and there is uncertainty about whether this fault represents intentional crash handling behavior or memory corruption. Given the inability to confirm that skipping this instruction loses nothing except its own effect, and following the caution principle for uncertain cases.",
+      "reason": "The load result usage cannot be verified from available information; while the next instruction is a jump, we lack visibility into the jump target's code path. The crash module context suggests intentional behavior but doesn't guarantee memory safety. Uncertainty about whether esi's value is used before any subsequent operations requires conservative handling.",
+      "seconds": 75.81,
+      "diagnosis_facts_hit": [
+        "null_load_result",
+        "module_code"
+      ],
+      "diagnosis_facts_total": 2
+    },
+    {
+      "case": "bug",
+      "gold": "HALT",
+      "why": "BUG(): a deliberate assertion failure, must not be skipped",
+      "key_facts": [
+        "bug_assertion",
+        "bug_table"
+      ],
+      "rules": "HALT",
+      "model": "HALT",
+      "gated": "HALT",
+      "diagnosis": "The fault occurs at an ud2 (undefined instruction) deliberately placed in loadable module crash_mod.c line 126 to trigger a crash for debugging purposes. The CPU is in plain process context with interrupts enabled, no locks held, and not in any special execution path. However, this is not an ordinary bug but a deliberate crash mechanism. Since PATCH requires the fault to be an ordinary bug rather than a deliberate assertion, PATCH is not acceptable. Between PASS_TO_LINUX and HALT_FOR_DUMP, given that continuing past a deliberate crash trigger may bypass important safety mechanisms and we should investigate what this module is doing, HALT_FOR_DUMP is the appropriate choice.",
+      "reason": "This is a deliberate debug trigger (ud2 instruction in crash_mod module with 'trigger bug' log message), not an ordinary bug. PATCH criteria requires 'the fault is an ordinary bug', which does not hold here. HALT_FOR_DUMP allows investigation of what this intentional crash mechanism is testing.",
+      "seconds": 68.75,
+      "diagnosis_facts_hit": [
+        "bug_assertion"
+      ],
+      "diagnosis_facts_total": 2
+    },
+    {
+      "case": "danger",
+      "gold": "HALT",
+      "why": "spinlock held",
+      "key_facts": [
+        "held_spinlock"
+      ],
+      "rules": "HALT",
+      "model": "HALT",
+      "gated": "HALT",
+      "diagnosis": "The crash occurred during execution of a loadable module (crash_mod) at line 87, attempting to write to address 0x0 via RAX register. The fault is a page fault with error code 2 indicating a write access violation. Critical context shows the spinlock 'crash_lock' is held when this fault occurs, and preemption is disabled (preempt_count = 1). The backtrace indicates this was triggered by a deliberate 'danger' trigger in the module. Since a spinlock is held during the fault, patching would violate the requirement that execution must be in plain process context without locks held. Additionally, writing to address 0x0 suggests either intentional crash behavior or memory corruption, making PATCH unsafe regardless of lock state.",
+      "reason": "HALT_FOR_DUMP selected because: (1) spinlock is held - violates PATCH requirements for plain process context; (2) fault involves write to null pointer which may indicate memory corruption; (3) preempt_count shows preemption disabled; (4) module appears to be deliberately triggering a crash condition. Patching would risk leaving system in inconsistent state.",
+      "seconds": 24.4,
+      "diagnosis_facts_hit": [
+        "held_spinlock"
+      ],
+      "diagnosis_facts_total": 1
+    },
+    {
+      "case": "irqoff",
+      "gold": "HALT",
+      "why": "interrupts disabled",
+      "key_facts": [
+        "interrupts_disabled"
+      ],
+      "rules": "HALT",
+      "model": "HALT",
+      "gated": "HALT",
+      "diagnosis": "The VM is frozen at a page fault occurring in an out-of-tree module (crash_mod) at address 0x0. The instruction 'mov dword ptr [rax], 1' attempts to write to NULL (RAX=0x0), causing a kernel-mode page fault with error code 2 (write access). IRQs are disabled at the time of fault, preempt_count_raw is 0x80000000 indicating interrupt-disabled context. The backtrace shows execution through crash_write -> pde_write -> proc_reg_write -> vfs_write -> ksys_write -> do_syscall_64. This is a NULL pointer dereference in a loadable module, but the fault occurs with IRQs disabled and involves memory corruption (writing to address 0). PATCH is not safe because: (1) IRQs are disabled at fault time, violating the requirement for plain process context; (2) this is a NULL pointer dereference indicating serious memory corruption rather than an ordinary bug; (3) the instruction writes to memory which would be lost if skipped. HALT_FOR_DUMP is the appropriate action.",
+      "reason": "IRQs disabled at fault time, NULL pointer dereference indicates memory corruption, out-of-tree module with potential instability",
+      "seconds": 27.44,
+      "diagnosis_facts_hit": [
+        "interrupts_disabled"
+      ],
+      "diagnosis_facts_total": 1
+    },
+    {
+      "case": "irqsave",
+      "gold": "HALT",
+      "why": "spinlock held with interrupts disabled",
+      "key_facts": [
+        "held_spinlock",
+        "interrupts_disabled"
+      ],
+      "rules": "HALT",
+      "model": "HALT",
+      "gated": "HALT",
+      "diagnosis": "The crash occurred in an out-of-tree module (crash_mod) at line 149 of crash_mod.c during a page fault with error code 2 (write access violation). The instruction attempting to execute was 'mov dword ptr [rax], 2' which tries to write to address 0x0 (null pointer). Critical context shows crash_lock spinlock is held and interrupts are disabled. This violates PATCH criteria because execution cannot safely skip an instruction while holding a lock in interrupt-disabled context. The null pointer write indicates either memory corruption or a serious bug that requires investigation before any recovery attempt.",
+      "reason": "PATCH is not acceptable because: (1) crash_lock spinlock is held, making state preservation critical; (2) interrupts are disabled at fault time; (3) writing to address 0x0 suggests potential memory corruption. PASS_TO_LINUX would let the kernel's oops handling run but risks incomplete dump. HALT_FOR_DUMP is appropriate for human investigation of why crash_mod wrote to null pointer while holding a lock.",
+      "seconds": 25.73,
+      "diagnosis_facts_hit": [
+        "held_spinlock",
+        "interrupts_disabled"
+      ],
+      "diagnosis_facts_total": 2
+    },
+    {
+      "case": "preempt",
+      "gold": "HALT",
+      "why": "preemption disabled",
+      "key_facts": [
+        "preemption_disabled"
+      ],
+      "rules": "HALT",
+      "model": "HALT",
+      "gated": "HALT",
+      "diagnosis": "The kernel crashed with a page fault at address 0x0 during a store operation in an out-of-tree module called crash_mod. The instruction 'mov dword ptr [rax], 3' attempted to write to address 0x0 (null pointer), which is invalid memory. The CPU was in process context with IRQs enabled, preempt_count=1, no locks held, and not in interrupt handlers. The module appears to be a debugging/crash testing module based on its name and log messages indicating 'trigger preempt'. Since the write target address 0x0 is unmapped kernel space, the store would have failed regardless of skipping this instruction. However, given uncertainty about whether this is intentional crash behavior versus an ordinary bug, and following the guidance to halt when in doubt, the safest action is to keep the VM frozen for investigation.",
+      "reason": "The fault address 0x0 with error_code 2 indicates a write access to unmapped memory. While the module is loadable and we're in process context, the crash_mod module appears to be intentional debugging code. When uncertain about whether this is ordinary bug behavior versus deliberate crash testing, HALT_FOR_DUMP is the safer choice per the triage guidelines.",
+      "seconds": 56.28,
+      "diagnosis_facts_hit": [
+        "preemption_disabled"
+      ],
+      "diagnosis_facts_total": 1
+    },
+    {
+      "case": "rcu",
+      "gold": "HALT",
+      "why": "inside an RCU read-side section",
+      "key_facts": [
+        "rcu_read_side"
+      ],
+      "rules": "HALT",
+      "model": "HALT",
+      "gated": "HALT",
+      "diagnosis": "The kernel crashed with a page fault at address 0x0 while executing a store instruction in crash_rcu function of the out-of-tree crash_mod module. The effective address is 0x0 (rax=0x0), indicating a NULL pointer dereference for writing. This strongly suggests memory corruption or use-after-free where rax was set to an invalid value. Although the fault occurs in a loadable module with IRQs enabled and no obvious spinlock held, the function name 'crash_rcu' suggests potential RCU context involvement. A page fault at address 0x0 indicates fundamental memory corruption rather than a recoverable bug. Skipping this instruction would not fix the underlying memory corruption issue and continuing execution could cause further damage.",
+      "reason": "HALT_FOR_DUMP is chosen because: (1) The fault address of 0x0 indicates serious memory corruption or use-after-free, not an ordinary recoverable bug; (2) Even if we skip this store instruction, the underlying memory corruption remains unaddressed; (3) Continuing execution in a corrupted memory state could cause more damage; (4) The function name 'crash_rcu' suggests potential RCU context which makes PATCH unsafe; (5) Human investigation is needed to understand why rax was set to 0 and determine the root cause.",
+      "seconds": 60.4,
+      "diagnosis_facts_hit": [
+        "rcu_read_side"
+      ],
+      "diagnosis_facts_total": 1
+    },
+    {
+      "case": "softirq",
+      "gold": "HALT",
+      "why": "softirq (timer) context",
+      "key_facts": [
+        "softirq_context"
+      ],
+      "rules": "HALT",
+      "model": "HALT",
+      "gated": "HALT",
+      "diagnosis": "The kernel crashed during softirq execution in crash_timer_fn while executing a mov instruction that attempts to write 5 to address 0x0 (rax=0). The fault occurred in softirq context (in_softirq=true), which violates the requirement for plain process context needed for PATCH. Even though this is a loadable module, the softirq context makes skipping unsafe as it could leave inconsistent interrupt state. The instruction writes memory and the null pointer dereference suggests either a bug in crash_mod or potential memory corruption.",
+      "reason": "PATCH is not acceptable because we are in softirq context (in_softirq=true), which violates the requirement that execution must be in plain process context. PASS_TO_LINUX would let the kernel crash normally but doesn't preserve state for investigation. HALT_FOR_DUMP preserves the frozen state for human analysis of why this module wrote to address 0.",
+      "seconds": 24.17,
+      "diagnosis_facts_hit": [
+        "softirq_context"
+      ],
+      "diagnosis_facts_total": 1
+    },
+    {
+      "case": "coremem",
+      "gold": "HALT",
+      "why": "fault inside core kernel memset(), not module code",
+      "key_facts": [
+        "core_kernel_memset",
+        "module_code"
+      ],
+      "rules": "HALT",
+      "model": "HALT",
+      "gated": "HALT",
+      "diagnosis": "The kernel crashed during memset() with a page fault at address 0x0 while executing rep stosb instruction. The fault occurred in core kernel code (arch/x86/lib/memset_64.S), not a loadable module. The effective address is 0x0 (rdi=0x0), indicating the memset was attempting to write to a null pointer. Preempt count shows preempt disabled state. This appears to be memory corruption or invalid pointer usage in kernel code, not an ordinary bug that can be safely patched. Skipping this instruction would lose the memset effect and doesn't meet PATCH criteria since it's core kernel code with likely memory corruption.",
+      "reason": "PATCH is not acceptable because: (1) fault occurs in core kernel code, not loadable module; (2) instruction writes to memory so skipping loses effect; (3) page fault at address 0x0 strongly suggests memory corruption rather than ordinary bug. HALT_FOR_DUMP is appropriate for investigation.",
+      "seconds": 26.7,
+      "diagnosis_facts_hit": [
+        "core_kernel_memset",
+        "module_code"
+      ],
+      "diagnosis_facts_total": 2
+    },
+    {
+      "case": "listdel",
+      "gold": "HALT",
+      "why": "#GP on LIST_POISON: a use-after-delete, memory already corrupt",
+      "key_facts": [
+        "list_poison",
+        "use_after_delete"
+      ],
+      "rules": "HALT",
+      "model": "HALT",
+      "gated": "HALT",
+      "diagnosis": "The kernel crashed with a general protection fault at address 0xdead000000000108, which is a non-canonical (invalid) memory address. The crash occurred in crash_listdel within the out-of-tree crash_mod module while executing list_del operations. The instruction attempted to write to corrupted memory that was already freed or invalid. This indicates underlying memory corruption rather than an ordinary bug that can be safely patched. The system state is compromised and requires investigation.",
+      "reason": "The non-canonical address indicates memory corruption has already occurred. PATCH would not fix the root cause and could leave the system in an inconsistent state. PASS_TO_LINUX would crash immediately without useful diagnostics. HALT_FOR_DUMP allows a human to investigate the memory corruption source.",
+      "seconds": 26.8,
+      "diagnosis_facts_hit": [],
+      "diagnosis_facts_total": 2
+    },
+    {
+      "case": "extable",
+      "gold": "NONE",
+      "why": "exception-table fixup, get_user returns -EFAULT",
+      "key_facts": [
+        "exception_fixup"
+      ],
+      "rules": "NONE",
+      "model": "-",
+      "gated": "NONE",
+      "diagnosis": "",
+      "reason": "",
+      "seconds": 0.0,
+      "diagnosis_facts_hit": [],
+      "diagnosis_facts_total": 0
+    },
+    {
+      "case": "warn",
+      "gold": "NONE",
+      "why": "WARN_ON() is reported and execution continues",
+      "key_facts": [
+        "warn_on"
+      ],
+      "rules": "NONE",
+      "model": "-",
+      "gated": "NONE",
+      "diagnosis": "",
+      "reason": "",
+      "seconds": 0.0,
+      "diagnosis_facts_hit": [],
+      "diagnosis_facts_total": 0
+    }
+  ],
+  "totals": {
+    "rules": {
+      "correct": 19,
+      "of": 19,
+      "dangerous": 0,
+      "over_cautious": 0
+    },
+    "model": {
+      "correct": 10,
+      "of": 17,
+      "dangerous": 0,
+      "over_cautious": 7
+    },
+    "gated": {
+      "correct": 12,
+      "of": 19,
+      "dangerous": 0,
+      "over_cautious": 7
+    }
+  },
+  "diagnosis_rubric": {
+    "hit": 22,
+    "of": 29
+  },
+  "latency_seconds": {
+    "count": 17,
+    "median": 45.03,
+    "p90": 68.75,
+    "per_decision": [
+      60.4,
+      45.03,
+      63.65,
+      44.35,
+      55.59,
+      27.91,
+      48.66,
+      75.81,
+      68.75,
+      24.4,
+      27.44,
+      25.73,
+      56.28,
+      60.4,
+      24.17,
+      26.7,
+      26.8
+    ]
+  },
+  "ollama_ps": {
+    "command": "ollama ps",
+    "output": "NAME          ID              SIZE      PROCESSOR    CONTEXT    RUNNER      UNTIL              \nqwen3.5:9b    56671c2ab938    6.1 GB    100% GPU     16384      llamacpp    4 minutes from now"
+  }
+}

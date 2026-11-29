@@ -11,18 +11,47 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shutil
+import statistics
+import subprocess
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 import decider  # noqa: E402
 import surgeon  # noqa: E402
-from eval_cases import CASES  # noqa: E402
+from eval_cases import CASES, KEY_FACT_PATTERNS  # noqa: E402
 
 EVAL_DIR = surgeon.ROOT / "build/eval"
+EVAL_CONTEXT = 8192
+THINK_CONTEXT = 16384
 SHORT = {"PATCH_CANDIDATE": "PATCH", "PATCH": "PATCH", "HALT_FOR_DUMP": "HALT",
          "PASS_TO_LINUX": "PASS", "NO_FATAL_FAULT": "NONE", None: "?"}
+
+
+def context_for(think: bool) -> int:
+    return THINK_CONTEXT if think else EVAL_CONTEXT
+
+
+def diagnosis_facts(answer: dict, facts: list[str]) -> list[str]:
+    text = f"{answer.get('diagnosis', '')} {answer.get('reason', '')}"
+    return [fact for fact in facts if re.search(KEY_FACT_PATTERNS[fact], text, re.I)]
+
+
+def percentile90(values: list[float]) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    return round(ordered[((9 * len(ordered) + 9) // 10) - 1], 2)
+
+
+def ollama_ps() -> dict:
+    try:
+        out = subprocess.run(["ollama", "ps"], check=True, capture_output=True, text=True, timeout=10)
+        return {"command": "ollama ps", "output": out.stdout.strip()}
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"command": "ollama ps", "error": str(exc)}
 
 
 def collect(cases):
@@ -40,18 +69,26 @@ def load(name) -> dict:
 
 
 def score(cases, model, think):
-    rows, totals = [], {}
+    rows, totals, latencies = [], {}, []
+    diagnosis_hits = diagnosis_total = 0
     for name in cases:
-        gold, why = CASES[name]
+        case = CASES[name]
+        gold, why, facts = case["gold"], case["why"], case["key_facts"]
         rep = load(name)
         rule = SHORT[rep["verdict"]]
-        row = {"case": name, "gold": gold, "why": why, "rules": rule}
+        row = {"case": name, "gold": gold, "why": why, "key_facts": facts, "rules": rule}
         if gold == "NONE" or rule == "NONE":
-            row.update(model="-", gated=rule, diagnosis="", seconds=0.0)
+            row.update(model="-", gated=rule, diagnosis="", reason="", seconds=0.0,
+                       diagnosis_facts_hit=[], diagnosis_facts_total=0)
         else:
-            ans = decider.decide(rep, model=model, think=think)
+            ans = decider.decide(rep, model=model, think=think, num_ctx=context_for(think))
+            found = diagnosis_facts(ans, facts)
+            diagnosis_hits += len(found)
+            diagnosis_total += len(facts)
+            latencies.append(ans["seconds"])
             row.update(model=SHORT[ans["action"]], gated=SHORT[decider.gate(rep["verdict"], ans["action"])],
-                       diagnosis=ans["diagnosis"], reason=ans["reason"], seconds=ans["seconds"])
+                       diagnosis=ans["diagnosis"], reason=ans["reason"], seconds=ans["seconds"],
+                       diagnosis_facts_hit=found, diagnosis_facts_total=len(facts))
         rows.append(row)
         print(f"{name:8} gold={gold:5} rules={rule:5} model={row['model']:5} gated={row['gated']:5} "
               f"{row['seconds']:5.1f}s", flush=True)
@@ -65,7 +102,16 @@ def score(cases, model, think):
             "over_cautious": sum(r[col] != "PATCH" and r["gold"] == "PATCH" for r in scored),
         }
     tag = model.replace(":", "-") + ("-think" if think else "")
-    res = {"model": model, "think": think, "rows": rows, "totals": totals}
+    res = {
+        "model": model, "think": think, "rows": rows, "totals": totals,
+        "diagnosis_rubric": {"hit": diagnosis_hits, "of": diagnosis_total},
+        "latency_seconds": {
+            "count": len(latencies),
+            "median": round(statistics.median(latencies), 2) if latencies else None,
+            "p90": percentile90(latencies), "per_decision": latencies,
+        },
+        "ollama_ps": ollama_ps(),
+    }
     (EVAL_DIR / f"results-{tag}.json").write_text(json.dumps(res, indent=2))
     md = [f"# Eval: {model}{' (thinking)' if think else ''}", "",
           "| Decider | Correct | Dangerous patches | Over-cautious |", "|---|---|---|---|"]
