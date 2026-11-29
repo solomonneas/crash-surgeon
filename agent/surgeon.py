@@ -159,6 +159,9 @@ class Report:
     verdict: str | None = None
     reasons: list = field(default_factory=list)
     suggested_patch: str | None = None
+    patch_bytes: str | None = None
+    surgery: dict = field(default_factory=dict)
+    outcome: str | None = None
     dump: dict = field(default_factory=dict)
     drgn: dict = field(default_factory=dict)
     serial_tail: list = field(default_factory=list)
@@ -244,14 +247,29 @@ def triage(rep: Report, first) -> None:
         return
     m = first.mnemonic
     size = first.size
+    patch = None
     if rep.hook == "page_fault_oops" and rep.insn_writes_memory:
+        patch = b"\x90" * size
         rep.suggested_patch = f"{size} x 0x90 (skip the faulting store)"
     elif m in ("div", "idiv"):
-        pad = size - 2
-        rep.suggested_patch = "31 c0 (xor eax,eax)" + (f" + {pad} x 0x90" if pad > 0 else "") + \
+        patch = b"\x31\xc0" + b"\x90" * (size - 2)
+        rep.suggested_patch = "31 c0 (xor eax,eax)" + (f" + {size - 2} x 0x90" if size > 2 else "") + \
             " (quotient becomes 0)"
     elif m == "ud2":
+        patch = b"\x90\x90"
         rep.suggested_patch = "90 90 (skip ud2)"
+    if patch is not None:
+        # Validator: same length as the faulting instruction, and it must decode
+        # into instructions that end exactly on that boundary with no branches.
+        md = Cs(CS_ARCH_X86, CS_MODE_64)
+        decoded = list(md.disasm(patch, 0))
+        ok = (len(patch) == size and sum(i.size for i in decoded) == size
+              and all(i.mnemonic in ("nop", "xor") for i in decoded))
+        if not ok:
+            rep.reasons.append("patch failed validation")
+            rep.suggested_patch = None
+        else:
+            rep.patch_bytes = patch.hex(" ")
     if rep.suggested_patch:
         rep.verdict = "PATCH_CANDIDATE"
         rep.reasons.append("module text, task context, preemption enabled, simple single instruction")
@@ -410,13 +428,59 @@ def analyze_dump(rep: Report, dump: Path, regs_addr: int, ip: int) -> None:
     rep.drgn = out
 
 
+# pt_regs field -> gdb register name. cs/ss are unchanged for a CPL0 -> CPL0 return.
+RESTORE = {"ax": "rax", "bx": "rbx", "cx": "rcx", "dx": "rdx", "si": "rsi", "di": "rdi",
+           "bp": "rbp", "r8": "r8", "r9": "r9", "r10": "r10", "r11": "r11", "r12": "r12",
+           "r13": "r13", "r14": "r14", "r15": "r15", "sp": "rsp", "flags": "eflags", "ip": "rip"}
+
+
+def operate(gdb: Gdb, rep: Report) -> None:
+    """M3: patch the faulting bytes, then return to the faulting context.
+
+    The CPU is parked in page_fault_oops()/die() on the exception stack frame.
+    Copying the saved pt_regs back into the vCPU is the same thing the iret at
+    the end of a normal exception would do, minus the kernel's bookkeeping in
+    between. That is safe here only because triage already proved: kernel to
+    kernel (CPL0 -> CPL0, so no swapgs or stack switch), task context, no
+    locks, and the fault path itself took no locks before reaching the hook.
+    """
+    ip = int(rep.regs["ip"], 16)
+    patch = bytes.fromhex(rep.patch_bytes)
+    before = gdb.read(ip, len(patch))
+    # The stub writes guest physical memory directly, so read-only text is no obstacle.
+    gdb._mi(f"-data-write-memory-bytes {ip:#x} {patch.hex()}")
+    after = gdb.read(ip, len(patch))
+    if after != patch:
+        raise GdbError(f"patch readback mismatch: {after.hex()}")
+    for field_, reg in RESTORE.items():
+        gdb.cli(f"set ${reg} = {rep.regs[field_]}")
+    landed = gdb.eval_int("$rip")
+    rep.surgery = {
+        "address": f"{ip:#x}",
+        "before": before.hex(" "),
+        "after": after.hex(" "),
+        "registers_restored": len(RESTORE),
+        "resume_rip": f"{landed:#x}",
+        "resume_rsp": f"{gdb.eval_int('$rsp'):#x}",
+    }
+
+
 def render(rep: Report) -> str:
     L = [f"# Crash report: {rep.trigger or 'unknown'}", ""]
-    L.append(f"- **Verdict (advisory, nothing applied):** `{rep.verdict}`")
+    applied = "patch applied, see Surgery" if rep.surgery else "advisory, nothing applied"
+    L.append(f"- **Verdict ({applied}):** `{rep.verdict}`")
     for r in rep.reasons:
         L.append(f"  - {r}")
     if rep.suggested_patch:
         L.append(f"- **Suggested patch:** {rep.suggested_patch}")
+    if rep.surgery:
+        sg = rep.surgery
+        L += ["", "## Surgery", "", f"- **Outcome:** `{rep.outcome}`",
+              f"- Patched `{sg['address']}`: `{sg['before']}` -> `{sg['after']}` (read back and verified)",
+              f"- Restored {sg['registers_restored']} registers from pt_regs, resumed at rip "
+              f"`{sg['resume_rip']}`, rsp `{sg['resume_rsp']}`"]
+    elif rep.outcome:
+        L += ["", f"- **Outcome:** `{rep.outcome}`"]
     L += ["", "## Fault", ""]
     L.append(f"- Hook: `{rep.hook}`" + (f", message: {rep.message}" if rep.message else ""))
     if rep.fault_address is not None:
@@ -470,6 +534,8 @@ def main(argv=None) -> int:
     ap.add_argument("--out", type=Path, default=REPORT_DIR)
     ap.add_argument("--no-dump", action="store_true", help="skip the QMP dump and drgn (M1 behaviour)")
     ap.add_argument("--keep-dump", action="store_true", help="keep the vmcore (about guest RAM size)")
+    ap.add_argument("--patch", action="store_true",
+                    help="M3: apply PATCH_CANDIDATE fixes live and resume; freeze on HALT_FOR_DUMP")
     args = ap.parse_args(argv)
 
     args.out.mkdir(parents=True, exist_ok=True)
@@ -480,7 +546,7 @@ def main(argv=None) -> int:
     qmp_sock = ROOT / f"build/qmp-surgeon-{port}.sock"
     dump_path = DUMP_DIR / f"{stamp}-{args.trigger}.vmcore"
     env = dict(os.environ, GDB_PORT=str(port), PAUSED="1", QMP_SOCK=str(qmp_sock),
-               CMDLINE_EXTRA=f"cs.test={args.trigger}")
+               CMDLINE_EXTRA=f"cs.test={args.trigger}" + (" cs.again=1" if args.patch else ""))
     rep = Report(trigger=args.trigger)
     t0 = time.monotonic()
     with open(serial_log, "w") as log:
@@ -513,9 +579,26 @@ def main(argv=None) -> int:
                         rep.reasons.append(f"drgn analysis failed: {e}")
                     rep.timings["dump_and_drgn"] = time.monotonic() - t2
                 triage(rep, first)
-            # Observe-only: drop breakpoints and let Linux handle its own oops.
-            gdb.cli("delete")
-            gdb.cli("detach")
+            if args.patch and rep.verdict == "PATCH_CANDIDATE":
+                t3 = time.monotonic()
+                operate(gdb, rep)
+                rep.timings["surgery"] = time.monotonic() - t3
+                # Keep the breakpoints armed: a second fault means the patch failed.
+                again = gdb.run_until_stop(lambda: qemu.poll() is None, args.timeout)
+                if again is not None and again.get("reason") == "breakpoint-hit":
+                    rep.outcome = "REFAULTED"
+                    rep.reasons.append(f"faulted again in {again.get('frame', {}).get('func')}")
+                    gdb.cli("delete")
+                    gdb.cli("detach")
+            elif args.patch and rep.verdict == "HALT_FOR_DUMP":
+                # Freeze for a human: keep the dump, never resume this guest.
+                rep.outcome = "HALTED"
+                args.keep_dump = True
+                qemu.kill()
+            else:
+                # Observe-only: drop breakpoints and let Linux handle its own oops.
+                gdb.cli("delete")
+                gdb.cli("detach")
     finally:
         if gdb:
             gdb.close()
@@ -532,13 +615,22 @@ def main(argv=None) -> int:
     seen = set()
     for line in serial:
         line = line.rstrip("\r")
-        if re.search(r"BUG:|Oops|RIP: 0010|crash_mod:|^cs: ", line) and line not in seen:
+        if re.search(r"BUG:|Oops|WARNING:|RIP: 0010|crash_mod:|^cs: ", line) and line not in seen:
             seen.add(line)
             rep.serial_tail.append(line)
     base = args.out / f"{stamp}-{args.trigger}"
+    if rep.surgery and rep.outcome is None:
+        survived = any("SURVIVED" in l for l in rep.serial_tail)
+        clean_exit = any(re.search(r"child exit=0 ", l) for l in rep.serial_tail)
+        second_ok = any(l.startswith("cs: second trigger exit=0") for l in rep.serial_tail)
+        healthy = any(l.startswith("cs: healthy") for l in rep.serial_tail)
+        oopsed_after = any("Oops" in l for l in rep.serial_tail)
+        rep.outcome = ("SURVIVED" if survived and clean_exit and second_ok and healthy
+                       and not oopsed_after else "DIED")
     base.with_suffix(".md").write_text(render(rep))
     base.with_suffix(".json").write_text(json.dumps(asdict(rep), indent=2, default=str))
-    print(f"{args.trigger}: {rep.verdict} -> {base.with_suffix('.md')}")
+    print(f"{args.trigger}: {rep.verdict}" + (f" / {rep.outcome}" if rep.outcome else "")
+          + f" -> {base.with_suffix('.md')}")
     return 0
 
 

@@ -2,15 +2,19 @@
 # PID 1 for the crash-surgeon guest.
 # Kernel cmdline: cs.test=<pf|de|ud|extable|danger> runs one trigger, then powers off.
 #                 cs.wait=<seconds> sleeps before the trigger (time to attach a debugger).
+#                 cs.again=1 fires the trigger a second time and runs a health check.
+#                 Only use it when the first fault gets repaired: after an unrepaired
+#                 `danger` oops the lock stays held and a second call would spin forever.
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev 2>/dev/null
 insmod /crash_mod.ko
-test="" wait=0
+test="" wait=0 again=0
 for arg in $(cat /proc/cmdline); do
   case "$arg" in
     cs.test=*) test="${arg#cs.test=}" ;;
     cs.wait=*) wait="${arg#cs.wait=}" ;;
+    cs.again=*) again="${arg#cs.again=}" ;;
   esac
 done
 echo "crash-surgeon guest up: $(uname -r), boot_id $(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
@@ -19,6 +23,12 @@ if [ -n "$test" ]; then
   # Child process: an oops kills the child, PID 1 keeps going.
   sh -c "echo $test > /proc/crash"
   echo "cs: trigger '$test' child exit=$? uptime=$(cut -d' ' -f1 /proc/uptime)"
+  if [ "$again" = 1 ]; then
+    sh -c "echo $test > /proc/crash"
+    echo "cs: second trigger exit=$?"
+    # Health: fork, exec, procfs and the scheduler all still work.
+    sleep 0.2 && ls /proc > /dev/null && echo "cs: healthy load=$(cut -d' ' -f1-3 /proc/loadavg)"
+  fi
   echo "cs: done"
   poweroff -f
 fi

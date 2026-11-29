@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""M1 + M2 acceptance: run the surgeon on every trigger and check each report."""
+"""M1-M3 acceptance: run the surgeon on every trigger and check each report.
+
+Pass 1 is observe-only (M1 + M2). Pass 2 runs with --patch (M3): pf/de/ud must
+survive and keep running, danger must be frozen with its dump kept.
+"""
 import json
 import sys
 import tempfile
@@ -58,5 +62,28 @@ with tempfile.TemporaryDirectory() as tmp:
         if any("SURVIVED" in l for l in rep["serial_tail"]):
             errs.append("guest claims SURVIVED but M1 never patches")
         print(("PASS " if not errs else "FAIL ") + trig + ("" if not errs else ": " + "; ".join(errs)))
+        fail |= bool(errs)
+M3 = {"pf": "SURVIVED", "de": "SURVIVED", "ud": "SURVIVED", "danger": "HALTED",
+      "extable": None}
+with tempfile.TemporaryDirectory() as tmp:
+    for trig, want in M3.items():
+        out = Path(tmp) / ("m3-" + trig)
+        surgeon.main(["--trigger", trig, "--patch", "--out", str(out)])
+        rep = json.loads(next(out.glob("*.json")).read_text())
+        errs = []
+        if rep["outcome"] != want:
+            errs.append(f"outcome {rep['outcome']} != {want}")
+        if want == "SURVIVED":
+            sg = rep["surgery"]
+            if sg.get("after") != rep["patch_bytes"] or sg.get("resume_rip") != rep["regs"]["ip"]:
+                errs.append(f"surgery record {sg}")
+        if want == "HALTED":
+            dump = Path(rep["dump"].get("path", "/nonexistent"))
+            if not dump.exists():
+                errs.append("halted guest lost its dump")
+            dump.unlink(missing_ok=True)
+            if any("SURVIVED" in l for l in rep["serial_tail"]):
+                errs.append("danger was resumed")
+        print(("PASS " if not errs else "FAIL ") + "m3 " + trig + ("" if not errs else ": " + "; ".join(errs)))
         fail |= bool(errs)
 sys.exit(fail)

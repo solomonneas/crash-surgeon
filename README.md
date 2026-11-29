@@ -23,11 +23,20 @@ art: [docs/design.md](docs/design.md).
   faulting module, task states, and the kernel log as it was *before* Linux
   printed the oops. A held lock is a second, independent `HALT_FOR_DUMP` signal.
   Dumps are deleted after analysis unless `--keep-dump`.
-- **Next, M3:** apply the suggested patch, emulate the `iret` from the saved
-  `pt_regs`, and resume.
+- **M3 done:** with `--patch`, a `PATCH_CANDIDATE` gets its bytes rewritten
+  through the stub (validated with Capstone, read back after writing), then the
+  saved `pt_regs` are copied into the vCPU, a hand-made `iret` from CPL0 to
+  CPL0, and the guest resumes at the faulting address. `pf`, `de` and `ud` all
+  print `SURVIVED`, call the patched function a second time with no fault, and
+  pass a health check. `danger` is never resumed: the VM is stopped and its
+  dump kept for a human.
+- **Next, M4:** a model chooses the action within these gates, plus an
+  evaluation set.
 
-A full-VM rollback snapshot (`savevm`) needs a writable disk image, and the guest
-runs from an initramfs only, so M2 keeps the forensic dump and leaves rollback to M3.
+Not done: a full-VM rollback snapshot (`savevm` needs a writable disk image,
+and this guest runs from an initramfs only). Guest uptime does not advance
+while the agent holds the VM, so "uptime kept counting" proves only that there
+was no reboot.
 
 ## Quick start
 
@@ -38,8 +47,9 @@ kernel build deps (`flex`, `bison`, `libelf-dev`, `bc`).
 make all          # fetch + checksum kernel, build bzImage/vmlinux, module, initramfs
 make smoke        # boot once per trigger, assert the expected oops
 make gdb-smoke    # stop in page_fault_oops / die and print the faulting instruction
-make report T=pf # M1 agent on one trigger, prints the report path
-make check        # M1+M2 acceptance: all five triggers, asserts each report
+make report T=pf # agent on one trigger (observe only), prints the report path
+.venv/bin/python agent/surgeon.py --trigger pf --patch   # live surgery
+make check        # M1-M3 acceptance: 5 observe-only runs + 5 --patch runs
 make run          # interactive shell; try: sh -c 'echo pf > /proc/crash'
 ```
 
@@ -90,3 +100,16 @@ the note's address to QEMU), and `CONFIG_PROC_KCORE` (which selects
 `VMCORE_INFO`). QEMU refuses to overwrite an existing dump file with a
 "Permission denied" error, so the agent deletes any stale file at the target
 path first.
+
+## Why the hand-made `iret` is safe here, and where it would not be
+
+At the breakpoint the CPU sits inside `page_fault_oops()` or `die()`, on the
+same kernel stack, with the faulting context saved in `pt_regs`. Writing those
+registers back skips everything the kernel did between the fault and the hook.
+That is fine only because triage already established: kernel mode on both
+sides (no `swapgs`, no stack switch), task context, `preempt_count == 0`, no
+module lock held, and the fault path took no locks of its own before the hook
+(for this `pf`, `do_user_addr_fault` goes straight to `page_fault_oops`
+without taking `mmap_lock`). A skipped store also means that write never
+happened. That is harmless for a test module and can corrupt real state, which
+is why `--patch` is opt-in and observe-only stays the default.
