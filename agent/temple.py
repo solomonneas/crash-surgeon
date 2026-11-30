@@ -514,16 +514,50 @@ def run(trigger: str, out: Path) -> dict:
     return result
 
 
-def main(argv=None) -> int:
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("install", "run"))
+    parser.add_argument("mode", choices=("install", "run", "experiment"))
     parser.add_argument("--trigger", choices=TRIGGERS, default="de")
     parser.add_argument("--out", type=Path, default=REPORTS)
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--code", help="one-line HolyC snippet for experiment mode")
+    source.add_argument("--code-file", type=Path, help="UTF-8 HolyC source file for experiment mode")
+    parser.add_argument("--timeout", type=float, default=30,
+                        help="experiment execution timeout in seconds (1 through 300)")
     args = parser.parse_args(argv)
+    if args.mode == "experiment" and args.code is None and args.code_file is None:
+        parser.error("experiment requires exactly one of --code or --code-file")
+    if args.mode != "experiment" and (args.code is not None or args.code_file is not None):
+        parser.error("--code and --code-file are only valid in experiment mode")
+    try:
+        validate_experiment_timeout(args.timeout)
+    except ValueError as exc:
+        parser.error(str(exc))
+    return args
+
+
+def load_experiment_source(args) -> tuple[str, str]:
+    if args.code is not None:
+        return normalize_experiment_code(args.code), "inline"
+    try:
+        code = args.code_file.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"experiment source must be UTF-8: {args.code_file}") from exc
+    return normalize_experiment_code(code), "file"
+
+
+def main(argv=None) -> int:
+    args = parse_args(argv)
     if args.mode == "install":
         install()
-    else:
+    elif args.mode == "run":
         run(args.trigger, args.out)
+    else:
+        code, source_kind = load_experiment_source(args)
+        result = execute_transaction(
+            code, "experiment", args.out, timeout=args.timeout,
+            completion_required=True, source_kind=source_kind)
+        print(f"{result['outcome']} -> {result['markdown_report']}")
     return 0
 
 

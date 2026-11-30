@@ -1,3 +1,6 @@
+import contextlib
+import io
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -158,6 +161,67 @@ class FixedTriggerTransactionTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "vector 6 != 0"):
                 temple.run("de", Path("/tmp/temple-test"))
 
+
+class ExperimentCliTests(unittest.TestCase):
+    def parse_error(self, argv):
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as raised:
+                temple.parse_args(argv)
+        self.assertEqual(raised.exception.code, 2)
+
+    def test_inline_code_source(self):
+        args = temple.parse_args(["experiment", "--code", "I64 answer=40+2;"])
+
+        self.assertEqual(
+            temple.load_experiment_source(args),
+            ("I64 answer=40+2;", "inline"),
+        )
+
+    def test_file_code_source(self):
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp) / "example.HC"
+            source.write_text("I64 answer=40+2;", encoding="utf-8")
+            args = temple.parse_args(["experiment", "--code-file", str(source)])
+
+            self.assertEqual(
+                temple.load_experiment_source(args),
+                ("I64 answer=40+2;", "file"),
+            )
+
+    def test_experiment_requires_one_code_source(self):
+        self.parse_error(["experiment"])
+
+    def test_experiment_rejects_both_code_sources(self):
+        self.parse_error(["experiment", "--code", "I64 a=1;", "--code-file", "example.HC"])
+
+    def test_file_source_must_be_utf8(self):
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp) / "bad.HC"
+            source.write_bytes(b"\xff")
+            args = temple.parse_args(["experiment", "--code-file", str(source)])
+
+            with self.assertRaisesRegex(ValueError, "UTF-8"):
+                temple.load_experiment_source(args)
+
+    def test_timeout_must_be_within_bounds(self):
+        self.parse_error(["experiment", "--code", "I64 a=1;", "--timeout", "0"])
+        self.parse_error(["experiment", "--code", "I64 a=1;", "--timeout", "301"])
+
+    def test_main_runs_experiment_and_prints_classification(self):
+        result = {"outcome": "COMPLETED", "markdown_report": "/tmp/report.md",
+                  "rolled_back": True, "alive_verified": True}
+        stdout = io.StringIO()
+        with mock.patch.object(temple, "execute_transaction", return_value=result) as execute:
+            with contextlib.redirect_stdout(stdout):
+                status = temple.main(["experiment", "--code", "I64 answer=40+2;"])
+
+        self.assertEqual(status, 0)
+        execute.assert_called_once_with(
+            "I64 answer=40+2;", "experiment", temple.REPORTS, timeout=30,
+            completion_required=True, source_kind="inline",
+        )
+        self.assertIn("COMPLETED", stdout.getvalue())
+        self.assertIn("/tmp/report.md", stdout.getvalue())
 
 if __name__ == "__main__":
     unittest.main()
