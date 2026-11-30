@@ -9,6 +9,7 @@ import os
 import random
 import re
 import socket
+import string
 import subprocess
 import sys
 import tempfile
@@ -22,6 +23,8 @@ ISO = ROOT / "build/temple/isos/zealos-publicdomain-bios-2026-11-24.iso"
 DISK = ROOT / "build/temple/disk.qcow2"
 REPORTS = ROOT / "build/reports/temple"
 SNAPSHOT = "temple-pre-fault"
+MAX_EXPERIMENT_CHARS = 512
+SUPPORTED_TEXT_CHARS = frozenset(string.ascii_letters + string.digits + " =;,()*/+.-_<>\"{}:")
 VECTORS = {0: "#DE divide error", 6: "#UD invalid opcode",
            13: "#GP general protection", 14: "#PF page fault"}
 TRIGGERS = {
@@ -29,6 +32,26 @@ TRIGGERS = {
     "ud": "U0 temple_ud(){asm{DU8 0x0F,0x0B; } };temple_ud();",
     "gp": "*0x0000800000000000(U8 *)=1;",
 }
+
+
+def normalize_experiment_code(code: str) -> str:
+    if not code or not code.strip():
+        raise ValueError("experiment code is empty")
+    if "\n" in code or "\r" in code:
+        raise ValueError("experiment code must be one line")
+    if len(code) > MAX_EXPERIMENT_CHARS:
+        raise ValueError(f"experiment code must be at most {MAX_EXPERIMENT_CHARS} characters")
+    unsupported = sorted(set(code) - SUPPORTED_TEXT_CHARS)
+    if unsupported:
+        display = ", ".join(ascii(char) for char in unsupported)
+        raise ValueError(f"experiment code contains unsupported keyboard characters: {display}")
+    return code
+
+
+def validate_experiment_timeout(value: float) -> float:
+    if not 1 <= value <= 300:
+        raise ValueError("experiment timeout must be 1 through 300 seconds")
+    return value
 
 
 class QMP:
