@@ -11,8 +11,9 @@ or restore a known-good execution point.
 
 The Linux track captures fatal kernel faults through QEMU's GDB stub, adds a
 pre-oops memory dump and drgn analysis, and can apply a narrowly validated,
-opt-in live repair. The default remains observe-only, and unsafe contexts stop
-for evidence instead of resuming.
+opt-in live repair. The default remains observe-only: it records the verdict,
+detaches, and lets Linux continue without a guest write. With `--patch`, a
+`HALT_FOR_DUMP` verdict instead preserves evidence and stops the VM.
 
 The ZealOS track runs bounded HolyC experiments as snapshot transactions. It
 classifies normal completion, selected CPU exceptions, and timeouts outside the
@@ -42,9 +43,9 @@ Every classified outcome performs a checked snapshot restore and must emit a
 separate recovery nonce through QEMU debugcon before the run succeeds.
 
 Those input limits bound keyboard automation. They are not a security sandbox.
-The disposable VM and its restored snapshot are the containment boundary. See
-[the ZealOS and HolyC runbook](docs/temple.md) for setup, image integrity,
-evidence, and limitations.
+The QEMU VM is the experiment boundary. Snapshot restoration is the rollback
+mechanism. Neither makes arbitrary HolyC safe to run. See [the ZealOS and HolyC
+runbook](docs/temple.md) for setup, image integrity, evidence, and limitations.
 
 ## Architecture and trust boundaries
 
@@ -92,7 +93,7 @@ flowchart LR
     Temple -->|"read IDT and stop<br/>at hardware breakpoints"| GDB
     GDB <--> Kernel
     GDB <--> IDT
-    Surgeon -->|"lifecycle and dump"| QMP
+    Surgeon -->|"dump-guest-memory"| QMP
     Temple -->|"keyboard, lifecycle,<br/>screenshots, snapshots"| QMP
     QMP --> Dump
     QMP --> Snap
@@ -123,29 +124,40 @@ flowchart TD
     Hook{"Fatal hook reached?"}
     Handled["Guest handles exception<br/>No surgeon intervention"]
     Frozen["vCPUs frozen at<br/>page_fault_oops / die / panic"]
-    Evidence["Capture pt_regs, instruction, context,<br/>stack, bug table, locks, tasks, printk,<br/>ELF dump, and drgn backtrace"]
+    Registers{"pt_regs available?"}
+    Evidence["Capture pt_regs, instruction,<br/>context, and stack through GDB"]
+    Dump{"Dump enabled and succeeds?"}
+    Optional["Optional dump and drgn evidence:<br/>locks, BUG table, tasks, and printk"]
     KernelMode{"Kernel mode?"}
     Pass["PASS_TO_LINUX"]
     Atomic{"IRQ, NMI, atomic context,<br/>preemption off, or IF cleared?"}
-    Lock{"Module lock held?"}
+    Lock{"drgn reports a held<br/>module lock, if available?"}
     Core{"Fault in core kernel text?"}
-    Bug{"Address in __bug_table?"}
+    Bug{"drgn reports a BUG table<br/>entry, if available?"}
     Supported{"Instruction has a<br/>validated repair?"}
-    Halt["HALT_FOR_DUMP<br/>Keep VM stopped and evidence"]
+    Halt["HALT_FOR_DUMP"]
     Rules["Rules approve<br/>PATCH_CANDIDATE"]
     Model{"Optional model enabled?"}
-    Veto{"Model vetoes<br/>the candidate?"}
+    ModelAction{"Model action?"}
     Candidate["PATCH_CANDIDATE<br/>still rules-approved"]
-    PatchMode{"--patch supplied?"}
-    Observe["Observe-only report<br/>No guest write"]
-    Validate["Validate bytes and disassembly<br/>Write and read back patch"]
+    HaltMode{"--patch supplied?"}
+    CandidateMode{"--patch supplied?"}
+    Observe["Observe-only: resume without mutation<br/>after detach, then report"]
+    Native["Resume Linux without mutation"]
+    Freeze["Stop VM and preserve evidence"]
+    Validate["Capstone validates candidate before write<br/>Write and read back exact bytes"]
     Resume["Restore saved registers<br/>ring-0 iret and health check"]
 
     Start --> Hook
     Hook -->|"No, fixed up or handled"| Handled
     Hook -->|"Yes"| Frozen
-    Frozen --> Evidence
-    Evidence --> KernelMode
+    Frozen --> Registers
+    Registers -->|"No: panic hook"| Halt
+    Registers -->|"Yes"| Evidence
+    Evidence --> Dump
+    Dump -->|"Yes"| Optional
+    Dump -->|"No or --no-dump"| KernelMode
+    Optional --> KernelMode
     KernelMode -->|"No"| Pass
     KernelMode -->|"Yes"| Atomic
     Atomic -->|"Yes"| Halt
@@ -160,12 +172,17 @@ flowchart TD
     Supported -->|"Yes"| Rules
     Rules --> Model
     Model -->|"No"| Candidate
-    Model -->|"Yes"| Veto
-    Veto -->|"Yes: model may only block"| Halt
-    Veto -->|"No"| Candidate
-    Candidate --> PatchMode
-    PatchMode -->|"No"| Observe
-    PatchMode -->|"Yes"| Validate
+    Model -->|"Yes"| ModelAction
+    ModelAction -->|"PATCH"| Candidate
+    ModelAction -->|"PASS_TO_LINUX"| Pass
+    ModelAction -->|"HALT_FOR_DUMP"| Halt
+    Pass --> Native
+    Halt --> HaltMode
+    HaltMode -->|"No"| Observe
+    HaltMode -->|"Yes"| Freeze
+    Candidate --> CandidateMode
+    CandidateMode -->|"No"| Observe
+    CandidateMode -->|"Yes"| Validate
     Validate --> Resume
 ```
 
@@ -188,32 +205,29 @@ sequenceDiagram
     QEMU-->>GDB: Hardware breakpoint at fatal hook
     GDB-->>Surgeon: Stopped vCPU and saved pt_regs
     Surgeon->>GDB: Read registers, stack, instruction, and context
-    Surgeon->>QMP: dump-guest-memory before Linux prints the oops
-    QMP-->>drgn: ELF memory image with VMCOREINFO
-    drgn-->>Surgeon: Backtrace, locks, tasks, and printk evidence
-    Surgeon->>Surgeon: Apply deterministic safety gates
+    opt Dump enabled and succeeds
+        Surgeon->>QMP: dump-guest-memory before Linux prints the oops
+        QMP-->>drgn: ELF memory image with VMCOREINFO
+        drgn-->>Surgeon: Backtrace, locks, tasks, and printk evidence
+    end
+    Surgeon->>Surgeon: Apply deterministic gates and optional model veto
 
     alt Observe-only run
-        Surgeon->>Surgeon: Write Markdown and JSON report
-        Surgeon->>GDB: Continue guest without mutation
+        Surgeon->>GDB: Detach and resume without mutation
         Guest-->>Surgeon: Native Linux oops for comparison
-    else Unsafe context or unsupported instruction
+        Surgeon->>Surgeon: Write Markdown and JSON report
+    else --patch and HALT_FOR_DUMP
         Surgeon->>Surgeon: HALT_FOR_DUMP and preserve evidence
-        Surgeon->>QMP: Keep VM stopped
-    else Rules approve and --patch is supplied
-        opt Model decider enabled
-            Surgeon->>Surgeon: Model may veto, never authorize
-        end
-        alt Model vetoes
-            Surgeon->>QMP: Keep VM stopped with evidence
-        else Candidate remains approved
-            Surgeon->>GDB: Write proposed instruction bytes
-            GDB-->>Surgeon: Read back exact bytes
-            Surgeon->>Surgeon: Capstone validates replacement
-            Surgeon->>GDB: Restore saved registers and ring-0 iret frame
-            GDB->>Guest: Resume at repaired instruction
-            Guest-->>Surgeon: SURVIVED and second-call health check
-        end
+        Surgeon->>QEMU: Terminate launched VM without resume
+    else --patch and PASS_TO_LINUX
+        Surgeon->>GDB: Detach and resume without mutation
+    else --patch and PATCH_CANDIDATE
+        Surgeon->>Surgeon: Capstone validates candidate before write
+        Surgeon->>GDB: Write proposed instruction bytes
+        GDB-->>Surgeon: Read back exact bytes
+        Surgeon->>GDB: Restore saved registers and ring-0 iret frame
+        GDB->>Guest: Resume at repaired instruction
+        Guest-->>Surgeon: SURVIVED and second-call health check
     end
 ```
 
@@ -254,7 +268,9 @@ stateDiagram-v2
     PrimaryError --> ProvisionalEvidence
 
     ProvisionalEvidence: Write classification and current evidence
-    ProvisionalEvidence --> Restore: Always after a successful savevm
+    ProvisionalEvidence --> Restore: Write succeeds
+    ProvisionalEvidence --> EvidenceWriteError: Write fails; remember error
+    EvidenceWriteError --> Restore: Rollback still required
     Restore: checked HMP loadvm
     Restore --> RollbackError: Restore failed
     Restore --> Recovery: Snapshot restored
@@ -263,12 +279,18 @@ stateDiagram-v2
     Recovery: Emit independent OK nonce through debugcon
     Recovery --> FinalReport: Exact nonce observed
     Recovery --> RecoveryError: Missing nonce or bad QMP state
-    FinalReport: Update JSON, Markdown, log, and screenshots
-    FinalReport --> [*]: Exit zero with classified outcome
+    RecoveryError --> FinalReport: Record recovery error
+    FinalReport: Finalize JSON and Markdown with collected artifacts
+    FinalReport --> FinalEvidenceError: Final write fails
+    FinalReport --> FailureCheck: Final write succeeds
+
+    state FailureCheck <<choice>>
+    FailureCheck --> FailureEvidence: Primary, evidence, or recovery error
+    FailureCheck --> [*]: Exit zero with classified outcome
 
     NoSnapshotError --> FailureEvidence
     RollbackError --> FailureEvidence
-    RecoveryError --> FailureEvidence
+    FinalEvidenceError --> FailureEvidence
     FailureEvidence: Preserve available evidence and error phase
     FailureEvidence --> [*]: Exit nonzero
 ```
