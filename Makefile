@@ -1,4 +1,4 @@
-.PHONY: all fetch kernel initramfs smoke gdb-smoke report check run clean temple-fetch temple-install temple-check
+.PHONY: all fetch kernel initramfs smoke gdb-smoke report check run clean temple-fetch temple-install temple-check temple-experiment-check
 all: kernel initramfs
 fetch:
 	scripts/fetch-kernel.sh
@@ -26,6 +26,8 @@ temple-install: temple-fetch .venv/.stamp
 	.venv/bin/python agent/temple.py install
 temple-check: temple-fetch .venv/.stamp
 	.venv/bin/python agent/temple_check.py
+temple-experiment-check: temple-fetch .venv/.stamp
+	.venv/bin/python agent/temple_experiment_check.py
 clean:
 	rm -rf build
 	$(MAKE) -C guest/crash_mod -f /dev/null clean 2>/dev/null; rm -f guest/crash_mod/*.ko guest/crash_mod/*.o guest/crash_mod/*.mod*

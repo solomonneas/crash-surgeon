@@ -1,12 +1,307 @@
 # crash-surgeon
 
-Catch a fatal Linux kernel fault from outside the guest, explain it, and
-(later, behind a flag) repair it live. A learning project inspired by the
-"Ring -1 Kernel Surgeon" in [alesha-pro/llm.asm](https://github.com/alesha-pro/llm.asm),
-rebuilt on QEMU/KVM + GDB stub so it runs on Intel hosts. Design and prior
-art: [docs/design.md](docs/design.md).
-Diagrams (open in a browser): [overview](docs/visuals/overview.html) and
-[decisions and surgery](docs/visuals/decisions-and-surgery.html).
+> A ring -1 fault lab for Linux, QEMU/KVM, ZealOS, and HolyC.
+
+`crash-surgeon` freezes disposable virtual machines at the boundary between a
+guest fault and its operating system's response. Host-side tools collect the
+machine state, apply deterministic safety rules, and either preserve the crash
+or restore a known-good execution point.
+
+## What this is
+
+The Linux track captures fatal kernel faults through QEMU's GDB stub, adds a
+pre-oops memory dump and drgn analysis, and can apply a narrowly validated,
+opt-in live repair. The default remains observe-only: it records the verdict,
+detaches, and lets Linux continue without a guest write. With `--patch`, a
+`HALT_FOR_DUMP` verdict instead preserves evidence and stops the VM.
+
+The ZealOS track runs bounded HolyC experiments as snapshot transactions. It
+classifies normal completion, selected CPU exceptions, and timeouts outside the
+guest, then restores the snapshot and proves that the restored shell executed
+an independent recovery nonce.
+
+The project was inspired by the "Ring -1 Kernel Surgeon" in
+[alesha-pro/llm.asm](https://github.com/alesha-pro/llm.asm) and rebuilt around
+QEMU/KVM, GDB, and QMP for Intel hosts. See [the design and prior
+art](docs/design.md), plus the supplemental [system
+overview](docs/visuals/overview.html) and [decision and surgery
+visual](docs/visuals/decisions-and-surgery.html).
+
+## HolyC in this project
+
+HolyC is the C-like interactive systems language used by
+[TempleOS](https://templeos.org/) and its modernized
+[ZealOS](https://zeal-operating-system.github.io/ZealOS-wiki/) fork. These
+systems use one ring-0 address space, without a user/kernel isolation boundary
+inside the guest.
+
+The runner accepts one validated line of at most 512 keyboard-supported
+characters. It types the snippet through QMP with a private completion emitter
+appended before Enter, while host-side GDB breakpoints watch selected IDT
+handlers. The result is classified as `COMPLETED`, `FAULT`, or `TIMEOUT`.
+Every classified outcome performs a checked snapshot restore and must emit a
+separate recovery nonce through QEMU debugcon before the run succeeds.
+
+Those input limits bound keyboard automation. They are not a security sandbox.
+The QEMU VM is the experiment boundary. Snapshot restoration is the rollback
+mechanism. Neither makes arbitrary HolyC safe to run. See [the ZealOS and HolyC
+runbook](docs/temple.md) for setup, image integrity, evidence, and limitations.
+
+## Architecture and trust boundaries
+
+The control plane stays on the trusted host. Both guests are disposable, and
+the host observes or restores them through QEMU interfaces instead of relying
+on a damaged guest to diagnose itself.
+
+```mermaid
+flowchart LR
+    subgraph Host["Trusted host control"]
+        direction TB
+        Surgeon["agent/surgeon.py<br/>Linux controller"]
+        Temple["agent/temple.py<br/>ZealOS controller"]
+        Gates["Deterministic<br/>safety gates"]
+        Drgn["drgn<br/>memory analysis"]
+        Reports[("Markdown, JSON,<br/>logs, and screenshots")]
+    end
+
+    subgraph Hypervisor["QEMU/KVM control boundary"]
+        direction TB
+        GDB["GDB stub"]
+        QMP["QMP monitor"]
+        Dump["dump-guest-memory"]
+        Snap["checked<br/>savevm / loadvm"]
+        Debugcon["debugcon<br/>I/O port 0xE9"]
+    end
+
+    subgraph Guests["UNTRUSTED AND DISPOSABLE GUEST STATE"]
+        direction TB
+        subgraph Linux["Linux guest"]
+            CrashMod["crash_mod<br/>fault triggers"]
+            Kernel["fatal kernel paths<br/>and pt_regs"]
+            Memory["RAM, locks,<br/>tasks, and printk"]
+        end
+        subgraph ZealOS["ZealOS guest"]
+            HolyC["HolyC shell<br/>single ring-0 space"]
+            IDT["selected IDT<br/>exception handlers"]
+            Disk["qcow2 state"]
+        end
+    end
+
+    CrashMod -->|"CPU exception"| Kernel
+    HolyC -->|"CPU exception"| IDT
+    Surgeon -->|"read registers and memory<br/>write approved patch"| GDB
+    Temple -->|"read IDT and stop<br/>at hardware breakpoints"| GDB
+    GDB <--> Kernel
+    GDB <--> IDT
+    Surgeon -->|"dump-guest-memory"| QMP
+    Temple -->|"keyboard, lifecycle,<br/>screenshots, snapshots"| QMP
+    QMP --> Dump
+    QMP --> Snap
+    Dump --> Drgn
+    Memory -. "ELF memory image" .-> Dump
+    Snap <--> Disk
+    Drgn --> Gates
+    GDB --> Gates
+    Gates --> Surgeon
+    HolyC -->|"DONE / OK nonce"| Debugcon
+    Debugcon --> Temple
+    Surgeon --> Reports
+    Temple --> Reports
+
+    style Guests stroke:#d73a49,stroke-width:3px,stroke-dasharray:8 5
+    style Host stroke:#2ea043,stroke-width:2px
+```
+
+## Linux crash-surgery decision flow
+
+Deterministic evidence decides whether a fault may proceed toward repair. A
+local model can make an approved candidate more conservative, but it cannot
+turn a rejected case into a patch.
+
+```mermaid
+flowchart TD
+    Start(["Fault trigger or handled exception"])
+    Hook{"Fatal hook reached?"}
+    Handled["Guest handles exception<br/>No surgeon intervention"]
+    Frozen["vCPUs frozen at<br/>page_fault_oops / die / panic"]
+    Registers{"pt_regs available?"}
+    Evidence["Capture pt_regs, instruction,<br/>context, and stack through GDB"]
+    Dump{"Dump enabled and succeeds?"}
+    Optional["Optional dump and drgn evidence:<br/>locks, BUG table, tasks, and printk"]
+    KernelMode{"Kernel mode?"}
+    Pass["PASS_TO_LINUX"]
+    Atomic{"IRQ, NMI, atomic context,<br/>preemption off, or IF cleared?"}
+    Lock{"drgn reports a held<br/>module lock, if available?"}
+    Core{"Fault in core kernel text?"}
+    Bug{"drgn reports a BUG table<br/>entry, if available?"}
+    Supported{"Supported repair passes<br/>Capstone validation?"}
+    Halt["HALT_FOR_DUMP"]
+    Rules["Rules approve<br/>PATCH_CANDIDATE"]
+    Model{"Optional model enabled?"}
+    ModelAction{"Model action?"}
+    Candidate["PATCH_CANDIDATE<br/>still rules-approved"]
+    HaltMode{"--patch supplied?"}
+    CandidateMode{"--patch supplied?"}
+    Observe["Observe-only: resume without mutation<br/>after detach, then report"]
+    Native["Resume Linux without mutation"]
+    Freeze["Stop VM and preserve evidence"]
+    Write["Write proposed bytes<br/>Read back exact bytes"]
+    Resume["Restore saved vCPU register state<br/>Resume at repaired RIP and check health"]
+
+    Start --> Hook
+    Hook -->|"No, fixed up or handled"| Handled
+    Hook -->|"Yes"| Frozen
+    Frozen --> Registers
+    Registers -->|"No: panic hook"| Halt
+    Registers -->|"Yes"| Evidence
+    Evidence --> Dump
+    Dump -->|"Yes"| Optional
+    Dump -->|"No or --no-dump"| KernelMode
+    Optional --> KernelMode
+    KernelMode -->|"No"| Pass
+    KernelMode -->|"Yes"| Atomic
+    Atomic -->|"Yes"| Halt
+    Atomic -->|"No"| Lock
+    Lock -->|"Yes"| Halt
+    Lock -->|"No"| Core
+    Core -->|"Yes"| Halt
+    Core -->|"No"| Bug
+    Bug -->|"Yes"| Halt
+    Bug -->|"No"| Supported
+    Supported -->|"No"| Halt
+    Supported -->|"Yes"| Rules
+    Rules --> Model
+    Model -->|"No"| Candidate
+    Model -->|"Yes"| ModelAction
+    ModelAction -->|"PATCH"| Candidate
+    ModelAction -->|"PASS_TO_LINUX"| Pass
+    ModelAction -->|"HALT_FOR_DUMP"| Halt
+    Pass --> Native
+    Halt --> HaltMode
+    HaltMode -->|"No"| Observe
+    HaltMode -->|"Yes"| Freeze
+    Candidate --> CandidateMode
+    CandidateMode -->|"No"| Observe
+    CandidateMode -->|"Yes"| Write
+    Write --> Resume
+```
+
+## Linux live-repair sequence
+
+The live path keeps the vCPUs frozen until evidence and policy agree. The
+observe-only path performs the same capture work without writing to the guest.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Guest as Linux guest
+    participant QEMU as QEMU/KVM
+    participant GDB as GDB stub
+    participant Surgeon as surgeon.py
+    participant QMP as QMP
+    participant drgn as drgn
+
+    Guest->>QEMU: Execute crash_mod trigger
+    QEMU-->>GDB: Hardware breakpoint at fatal hook
+    GDB-->>Surgeon: Stopped vCPU and saved pt_regs
+    Surgeon->>GDB: Read registers, stack, instruction, and context
+    opt Dump enabled and succeeds
+        Surgeon->>QMP: dump-guest-memory before Linux prints the oops
+        QMP-->>drgn: ELF memory image with VMCOREINFO
+        drgn-->>Surgeon: Backtrace, locks, tasks, and printk evidence
+    end
+    Surgeon->>Surgeon: Apply deterministic safety gates
+    opt Rules find a supported repair
+        Surgeon->>Surgeon: Capstone validates candidate bytes
+        opt Model decider enabled
+            Surgeon->>Surgeon: Model may veto, never authorize
+        end
+    end
+
+    alt Observe-only run
+        Surgeon->>GDB: Detach and resume without mutation
+        Guest-->>Surgeon: Native Linux oops for comparison
+        Surgeon->>Surgeon: Write Markdown and JSON report
+    else --patch and HALT_FOR_DUMP
+        Surgeon->>Surgeon: HALT_FOR_DUMP and preserve evidence
+        Surgeon->>QEMU: Terminate launched VM without resume
+    else --patch and PASS_TO_LINUX
+        Surgeon->>GDB: Detach and resume without mutation
+    else --patch and PATCH_CANDIDATE
+        Surgeon->>GDB: Write proposed instruction bytes
+        GDB-->>Surgeon: Read back exact bytes
+        Surgeon->>GDB: Restore saved vCPU register state
+        GDB->>Guest: Resume at repaired instruction
+        Guest-->>Surgeon: SURVIVED and second-call health check
+    end
+```
+
+## ZealOS and HolyC transaction lifecycle
+
+The HolyC track treats each experiment as a transaction. Once a snapshot has
+been saved, classification and internal errors converge on the same checked
+rollback path before any recovery claim is accepted.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Validate
+    Validate: Validate one line, length,
+    Validate: keyboard characters, and timeout
+    Validate --> Rejected: Invalid input
+    Validate --> Boot: Valid input
+    Rejected --> [*]: Exit nonzero before QEMU
+
+    Boot --> Arm
+    Arm: Read IDT through GDB
+    Arm: Set four hardware breakpoints
+    Arm --> Save
+    Save: checked HMP savevm
+    Save --> NoSnapshotError: Save failed
+    Save --> Inject: Snapshot saved
+
+    Inject: Type snippet plus private DONE emitter
+    Inject: Press Enter once
+    Inject --> Observe
+    Inject --> PrimaryError: Injection or capture error
+
+    Observe --> Completed: Exact DONE nonce
+    Observe --> Fault: Selected IDT breakpoint
+    Observe --> Timeout: Deadline with no observation
+    Completed --> ProvisionalEvidence
+    Fault --> ProvisionalEvidence
+    Timeout --> ProvisionalEvidence
+    PrimaryError --> ProvisionalEvidence
+
+    ProvisionalEvidence: Write classification and current evidence
+    ProvisionalEvidence --> SnapshotAvailable: Write succeeds
+    ProvisionalEvidence --> EvidenceWriteError: Write fails; remember error
+    EvidenceWriteError --> SnapshotAvailable: Continue transaction cleanup
+    state SnapshotAvailable <<choice>>
+    SnapshotAvailable --> Restore: Snapshot was saved
+    SnapshotAvailable --> FinalReport: Save failed; no rollback possible
+    Restore: checked HMP loadvm
+    Restore --> RollbackError: Restore failed
+    Restore --> Recovery: Snapshot restored
+
+    Recovery: Guest must be running
+    Recovery: Emit independent OK nonce through debugcon
+    Recovery --> FinalReport: Exact nonce observed
+    Recovery --> RecoveryError: Missing nonce or bad QMP state
+    RecoveryError --> FinalReport: Record recovery error
+    RollbackError --> FinalReport: Record rollback error
+    FinalReport: Finalize JSON and Markdown with collected artifacts
+    FinalReport --> FinalEvidenceError: Final write fails
+    FinalReport --> FailureCheck: Final write succeeds
+
+    state FailureCheck <<choice>>
+    FailureCheck --> FailureEvidence: Primary, evidence, rollback, or recovery error
+    FailureCheck --> [*]: Exit zero with classified outcome
+
+    NoSnapshotError --> ProvisionalEvidence
+    FinalEvidenceError --> [*]: Exit nonzero; reports may be partial or absent
+    FailureEvidence: Preserve available evidence and recorded error phases
+    FailureEvidence --> [*]: Exit nonzero
+```
 
 ## Status
 
@@ -38,6 +333,9 @@ Diagrams (open in a browser): [overview](docs/visuals/overview.html) and
   can veto a patch but never force one. Results below.
 - **M5 done:** observe-only triage against a disposable Proxmox VM for `pf`,
   `danger`, and core-kernel `coremem` faults.
+- **M6 done:** bounded HolyC experiments in ZealOS classify completion, selected
+  CPU faults, or timeout, then always restore a QEMU snapshot and prove recovery
+  through a unique debugcon token.
 - Proxmox runbook and reports: [docs/proxmox.md](docs/proxmox.md).
 - **TempleOS stretch track:** ZealOS guest fault capture and snapshot rollback: [docs/temple.md](docs/temple.md).
 
@@ -46,7 +344,9 @@ and this guest runs from an initramfs only). Guest uptime does not advance
 while the agent holds the VM, so "uptime kept counting" proves only that there
 was no reboot.
 
-- **TempleOS track status:** ZealOS #DE and #GP capture and rollback pass. Visible post-restore output and the #UD HolyC trigger remain unresolved.
+- **TempleOS track status:** ZealOS #DE, #UD, and #GP capture and rollback pass.
+  Transactional HolyC experiments also pass completion and post-restore
+  debugcon checks.
 
 ## Quick start
 
@@ -60,6 +360,8 @@ make gdb-smoke    # stop in page_fault_oops / die and print the faulting instruc
 make report T=pf # agent on one trigger (observe only), prints the report path
 .venv/bin/python agent/surgeon.py --trigger pf --patch   # live surgery
 make check        # M1-M3 acceptance: 5 observe-only runs + 5 --patch runs
+make temple-check # ZealOS #DE, #UD, and #GP rollback acceptance
+make temple-experiment-check # completed, faulted, and timed-out HolyC transactions
 .venv/bin/python agent/eval.py collect   # M4: boot all 19 cases, cache evidence
 .venv/bin/python agent/eval.py score [--think] [--model TAG]   # needs Ollama
 make run          # interactive shell; try: sh -c 'echo pf > /proc/crash'

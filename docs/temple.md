@@ -17,6 +17,7 @@ repository's `.venv` dependencies. On this workstation, the ISO is stored in
 make temple-fetch
 make temple-install
 make temple-check
+make temple-experiment-check
 ```
 
 `temple-install` creates `build/temple/disk.qcow2`, boots the ISO with that
@@ -33,7 +34,7 @@ prompts, then rerun `make temple-check`.
 
 The selected image is ZealOS's BIOS build, which fits this project's legacy
 BIOS QEMU setup. The ZealOS project describes it as a modernized TempleOS fork.
-The release also publishes a BSD-2 licensed UEFI image; this task uses the
+The release also publishes a BSD-2 licensed UEFI image. This task uses the
 separately published Public Domain BIOS image.
 
 - Release: [ZealOS pre-built ISOs](https://github.com/Zeal-Operating-System/ZealOS/releases/tag/latest)
@@ -43,7 +44,7 @@ separately published Public Domain BIOS image.
 
 The fetch script checks the published digest before each use. The asset URL is
 the ZealOS GitHub release asset. The release metadata was retrieved on
-2026-11-29; the publication date shown by GitHub is 2026-11-24.
+2026-11-29. The publication date shown by GitHub is 2026-11-24.
 
 ## IDT capture path
 
@@ -79,12 +80,55 @@ restored, and the unique alive token to be found in debugcon.
 
 Reports and paired PNGs go under `build/reports/temple/`.
 
+## Transactional HolyC experiments
+
+The `experiment` command runs one bounded HolyC snippet and then restores the
+pre-experiment snapshot regardless of the outcome:
+
+```sh
+.venv/bin/python agent/temple.py experiment --code 'I64 answer=40+2;'
+.venv/bin/python agent/temple.py experiment --code-file example.HC --timeout 60
+```
+
+Provide exactly one of `--code` or `--code-file`. Input must be one line of no
+more than 512 characters using the keyboard characters supported by the QMP
+injector. A code file must contain UTF-8 text and must not contain a newline.
+The timeout defaults to 30 seconds and accepts values from 1 through 300.
+
+The runner assigns one of three outcomes:
+
+- `COMPLETED` means the snippet finished and a unique `DONE` token reached
+  QEMU's debugcon device.
+- `FAULT` means one of the selected CPU exception breakpoints fired before a
+  completion token was accepted.
+- `TIMEOUT` means neither observation arrived before the configured limit.
+
+The runner appends its completion emitter to the submitted shell line before
+pressing Enter. A fault therefore prevents that emitter from running without
+leaving a later keyboard command queued behind the stopped guest.
+
+All three outcomes restore the same pre-experiment QEMU snapshot. After the
+restore, the runner sends a separate HolyC function that writes a unique `OK`
+token to debugcon. A classified outcome is successful only when the guest is
+running and this exact recovery token is present.
+
+Each run writes JSON and Markdown reports, the submitted code and its SHA-256,
+keyboard and execution timings, the debugcon log, and screenshots from before
+and after rollback. Fault reports also contain the exception vector, registers,
+faulting bytes, and disassembly. `make temple-experiment-check` runs completed,
+#UD fault, and timeout cases. It checks rollback and recovery for all three,
+confirms queued completion input disappears after fault and timeout restores,
+and checks every evidence file.
+
 ## Limits
 
-This is an emulator experiment, not a production crash dumper. It depends on
+This is an emulator experiment, not a production crash dumper or a security
+boundary. It depends on
 QEMU's GDB stub, HMP output format, VGA keyboard input, a compatible BIOS ISO,
 and the current ZealOS exception-frame layout. A handler may use an IST stack or
 change its entry code in a future release. In those cases the IDT or stack-frame
 decoder needs to be updated. The rollback loses all guest changes made since
-the snapshot. It demonstrates that the OS resumes after selected CPU
-exceptions; it does not show that the exception itself was repaired.
+the snapshot. The input restrictions bound keyboard automation, not what HolyC
+can do inside this disposable guest. The runner demonstrates repeatable
+classification and recovery after selected CPU exceptions. It does not repair
+the submitted code or make arbitrary HolyC safe on a persistent machine.
