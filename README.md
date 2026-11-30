@@ -46,6 +46,233 @@ The disposable VM and its restored snapshot are the containment boundary. See
 [the ZealOS and HolyC runbook](docs/temple.md) for setup, image integrity,
 evidence, and limitations.
 
+## Architecture and trust boundaries
+
+The control plane stays on the trusted host. Both guests are disposable, and
+the host observes or restores them through QEMU interfaces instead of relying
+on a damaged guest to diagnose itself.
+
+```mermaid
+flowchart LR
+    subgraph Host["Trusted host control"]
+        direction TB
+        Surgeon["agent/surgeon.py<br/>Linux controller"]
+        Temple["agent/temple.py<br/>ZealOS controller"]
+        Gates["Deterministic<br/>safety gates"]
+        Drgn["drgn<br/>memory analysis"]
+        Reports[("Markdown, JSON,<br/>logs, and screenshots")]
+    end
+
+    subgraph Hypervisor["QEMU/KVM control boundary"]
+        direction TB
+        GDB["GDB stub"]
+        QMP["QMP monitor"]
+        Dump["dump-guest-memory"]
+        Snap["checked<br/>savevm / loadvm"]
+        Debugcon["debugcon<br/>I/O port 0xE9"]
+    end
+
+    subgraph Guests["UNTRUSTED AND DISPOSABLE GUEST STATE"]
+        direction TB
+        subgraph Linux["Linux guest"]
+            CrashMod["crash_mod<br/>fault triggers"]
+            Kernel["fatal kernel paths<br/>and pt_regs"]
+            Memory["RAM, locks,<br/>tasks, and printk"]
+        end
+        subgraph ZealOS["ZealOS guest"]
+            HolyC["HolyC shell<br/>single ring-0 space"]
+            IDT["selected IDT<br/>exception handlers"]
+            Disk["qcow2 state"]
+        end
+    end
+
+    CrashMod -->|"CPU exception"| Kernel
+    HolyC -->|"CPU exception"| IDT
+    Surgeon -->|"read registers and memory<br/>write approved patch"| GDB
+    Temple -->|"read IDT and stop<br/>at hardware breakpoints"| GDB
+    GDB <--> Kernel
+    GDB <--> IDT
+    Surgeon -->|"lifecycle and dump"| QMP
+    Temple -->|"keyboard, lifecycle,<br/>screenshots, snapshots"| QMP
+    QMP --> Dump
+    QMP --> Snap
+    Dump --> Drgn
+    Memory -. "ELF memory image" .-> Dump
+    Snap <--> Disk
+    Drgn --> Gates
+    GDB --> Gates
+    Gates --> Surgeon
+    HolyC -->|"DONE / OK nonce"| Debugcon
+    Debugcon --> Temple
+    Surgeon --> Reports
+    Temple --> Reports
+
+    style Guests stroke:#d73a49,stroke-width:3px,stroke-dasharray:8 5
+    style Host stroke:#2ea043,stroke-width:2px
+```
+
+## Linux crash-surgery decision flow
+
+Deterministic evidence decides whether a fault may proceed toward repair. A
+local model can make an approved candidate more conservative, but it cannot
+turn a rejected case into a patch.
+
+```mermaid
+flowchart TD
+    Start(["Fault trigger or handled exception"])
+    Hook{"Fatal hook reached?"}
+    Handled["Guest handles exception<br/>No surgeon intervention"]
+    Frozen["vCPUs frozen at<br/>page_fault_oops / die / panic"]
+    Evidence["Capture pt_regs, instruction, context,<br/>stack, bug table, locks, tasks, printk,<br/>ELF dump, and drgn backtrace"]
+    KernelMode{"Kernel mode?"}
+    Pass["PASS_TO_LINUX"]
+    Atomic{"IRQ, NMI, atomic context,<br/>preemption off, or IF cleared?"}
+    Lock{"Module lock held?"}
+    Core{"Fault in core kernel text?"}
+    Bug{"Address in __bug_table?"}
+    Supported{"Instruction has a<br/>validated repair?"}
+    Halt["HALT_FOR_DUMP<br/>Keep VM stopped and evidence"]
+    Rules["Rules approve<br/>PATCH_CANDIDATE"]
+    Model{"Optional model enabled?"}
+    Veto{"Model vetoes<br/>the candidate?"}
+    Candidate["PATCH_CANDIDATE<br/>still rules-approved"]
+    PatchMode{"--patch supplied?"}
+    Observe["Observe-only report<br/>No guest write"]
+    Validate["Validate bytes and disassembly<br/>Write and read back patch"]
+    Resume["Restore saved registers<br/>ring-0 iret and health check"]
+
+    Start --> Hook
+    Hook -->|"No, fixed up or handled"| Handled
+    Hook -->|"Yes"| Frozen
+    Frozen --> Evidence
+    Evidence --> KernelMode
+    KernelMode -->|"No"| Pass
+    KernelMode -->|"Yes"| Atomic
+    Atomic -->|"Yes"| Halt
+    Atomic -->|"No"| Lock
+    Lock -->|"Yes"| Halt
+    Lock -->|"No"| Core
+    Core -->|"Yes"| Halt
+    Core -->|"No"| Bug
+    Bug -->|"Yes"| Halt
+    Bug -->|"No"| Supported
+    Supported -->|"No"| Halt
+    Supported -->|"Yes"| Rules
+    Rules --> Model
+    Model -->|"No"| Candidate
+    Model -->|"Yes"| Veto
+    Veto -->|"Yes: model may only block"| Halt
+    Veto -->|"No"| Candidate
+    Candidate --> PatchMode
+    PatchMode -->|"No"| Observe
+    PatchMode -->|"Yes"| Validate
+    Validate --> Resume
+```
+
+## Linux live-repair sequence
+
+The live path keeps the vCPUs frozen until evidence and policy agree. The
+observe-only path performs the same capture work without writing to the guest.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Guest as Linux guest
+    participant QEMU as QEMU/KVM
+    participant GDB as GDB stub
+    participant Surgeon as surgeon.py
+    participant QMP as QMP
+    participant drgn as drgn
+
+    Guest->>QEMU: Execute crash_mod trigger
+    QEMU-->>GDB: Hardware breakpoint at fatal hook
+    GDB-->>Surgeon: Stopped vCPU and saved pt_regs
+    Surgeon->>GDB: Read registers, stack, instruction, and context
+    Surgeon->>QMP: dump-guest-memory before Linux prints the oops
+    QMP-->>drgn: ELF memory image with VMCOREINFO
+    drgn-->>Surgeon: Backtrace, locks, tasks, and printk evidence
+    Surgeon->>Surgeon: Apply deterministic safety gates
+
+    alt Observe-only run
+        Surgeon->>Surgeon: Write Markdown and JSON report
+        Surgeon->>GDB: Continue guest without mutation
+        Guest-->>Surgeon: Native Linux oops for comparison
+    else Unsafe context or unsupported instruction
+        Surgeon->>Surgeon: HALT_FOR_DUMP and preserve evidence
+        Surgeon->>QMP: Keep VM stopped
+    else Rules approve and --patch is supplied
+        opt Model decider enabled
+            Surgeon->>Surgeon: Model may veto, never authorize
+        end
+        alt Model vetoes
+            Surgeon->>QMP: Keep VM stopped with evidence
+        else Candidate remains approved
+            Surgeon->>GDB: Write proposed instruction bytes
+            GDB-->>Surgeon: Read back exact bytes
+            Surgeon->>Surgeon: Capstone validates replacement
+            Surgeon->>GDB: Restore saved registers and ring-0 iret frame
+            GDB->>Guest: Resume at repaired instruction
+            Guest-->>Surgeon: SURVIVED and second-call health check
+        end
+    end
+```
+
+## ZealOS and HolyC transaction lifecycle
+
+The HolyC track treats each experiment as a transaction. Once a snapshot has
+been saved, classification and internal errors converge on the same checked
+rollback path before any recovery claim is accepted.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Validate
+    Validate: Validate one line, length,
+    Validate: keyboard characters, and timeout
+    Validate --> Rejected: Invalid input
+    Validate --> Boot: Valid input
+    Rejected --> [*]: Exit nonzero before QEMU
+
+    Boot --> Arm
+    Arm: Read IDT through GDB
+    Arm: Set four hardware breakpoints
+    Arm --> Save
+    Save: checked HMP savevm
+    Save --> NoSnapshotError: Save failed
+    Save --> Inject: Snapshot saved
+
+    Inject: Type snippet plus private DONE emitter
+    Inject: Press Enter once
+    Inject --> Observe
+    Inject --> PrimaryError: Injection or capture error
+
+    Observe --> Completed: Exact DONE nonce
+    Observe --> Fault: Selected IDT breakpoint
+    Observe --> Timeout: Deadline with no observation
+    Completed --> ProvisionalEvidence
+    Fault --> ProvisionalEvidence
+    Timeout --> ProvisionalEvidence
+    PrimaryError --> ProvisionalEvidence
+
+    ProvisionalEvidence: Write classification and current evidence
+    ProvisionalEvidence --> Restore: Always after a successful savevm
+    Restore: checked HMP loadvm
+    Restore --> RollbackError: Restore failed
+    Restore --> Recovery: Snapshot restored
+
+    Recovery: Guest must be running
+    Recovery: Emit independent OK nonce through debugcon
+    Recovery --> FinalReport: Exact nonce observed
+    Recovery --> RecoveryError: Missing nonce or bad QMP state
+    FinalReport: Update JSON, Markdown, log, and screenshots
+    FinalReport --> [*]: Exit zero with classified outcome
+
+    NoSnapshotError --> FailureEvidence
+    RollbackError --> FailureEvidence
+    RecoveryError --> FailureEvidence
+    FailureEvidence: Preserve available evidence and error phase
+    FailureEvidence --> [*]: Exit nonzero
+```
+
 ## Status
 
 - **M0 done:** debug kernel (Linux 6.18.65 LTS, `tinyconfig` + DWARF5,
