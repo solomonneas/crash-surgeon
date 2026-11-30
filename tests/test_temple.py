@@ -76,6 +76,34 @@ class ObservationTests(unittest.TestCase):
         )
 
 
+class SnapshotRestoreTests(unittest.TestCase):
+    def test_completed_transaction_detaches_before_restore(self):
+        calls = []
+        gdb = mock.Mock()
+        gdb.close.side_effect = lambda: calls.append("close")
+        qmp = mock.Mock()
+        qmp.hmp.side_effect = lambda command: calls.append(command)
+
+        remaining_gdb = temple.restore_transaction_snapshot(gdb, qmp, "COMPLETED")
+
+        self.assertIsNone(remaining_gdb)
+        self.assertEqual(calls, ["close", f"loadvm {temple.SNAPSHOT}"])
+        gdb.cli.assert_not_called()
+
+    def test_fault_transaction_restores_while_stopped_then_detaches(self):
+        calls = []
+        gdb = mock.Mock()
+        gdb.cli.side_effect = lambda command: calls.append(command)
+        qmp = mock.Mock()
+        qmp.hmp.side_effect = lambda command: calls.append(command)
+
+        remaining_gdb = temple.restore_transaction_snapshot(gdb, qmp, "FAULT")
+
+        self.assertIs(remaining_gdb, gdb)
+        self.assertEqual(calls, [f"loadvm {temple.SNAPSHOT}", "detach"])
+        gdb.close.assert_not_called()
+
+
 class TransactionReportTests(unittest.TestCase):
     def evidence(self, outcome):
         return {

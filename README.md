@@ -38,6 +38,9 @@ Diagrams (open in a browser): [overview](docs/visuals/overview.html) and
   can veto a patch but never force one. Results below.
 - **M5 done:** observe-only triage against a disposable Proxmox VM for `pf`,
   `danger`, and core-kernel `coremem` faults.
+- **M6 done:** bounded HolyC experiments in ZealOS classify completion, selected
+  CPU faults, or timeout, then always restore a QEMU snapshot and prove recovery
+  through a unique debugcon token.
 - Proxmox runbook and reports: [docs/proxmox.md](docs/proxmox.md).
 - **TempleOS stretch track:** ZealOS guest fault capture and snapshot rollback: [docs/temple.md](docs/temple.md).
 
@@ -46,7 +49,9 @@ and this guest runs from an initramfs only). Guest uptime does not advance
 while the agent holds the VM, so "uptime kept counting" proves only that there
 was no reboot.
 
-- **TempleOS track status:** ZealOS #DE and #GP capture and rollback pass; visible post-restore output and the #UD HolyC trigger remain unresolved.
+- **TempleOS track status:** ZealOS #DE, #UD, and #GP capture and rollback pass.
+  Transactional HolyC experiments also pass completion and post-restore
+  debugcon checks.
 
 ## Quick start
 
@@ -60,6 +65,8 @@ make gdb-smoke    # stop in page_fault_oops / die and print the faulting instruc
 make report T=pf # agent on one trigger (observe only), prints the report path
 .venv/bin/python agent/surgeon.py --trigger pf --patch   # live surgery
 make check        # M1-M3 acceptance: 5 observe-only runs + 5 --patch runs
+make temple-check # ZealOS #DE, #UD, and #GP rollback acceptance
+make temple-experiment-check # completed HolyC transaction and rollback acceptance
 .venv/bin/python agent/eval.py collect   # M4: boot all 19 cases, cache evidence
 .venv/bin/python agent/eval.py score [--think] [--model TAG]   # needs Ollama
 make run          # interactive shell; try: sh -c 'echo pf > /proc/crash'

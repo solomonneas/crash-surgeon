@@ -265,15 +265,14 @@ def regs_from_gdb(gdb) -> dict[str, int]:
     return out
 
 
-def wait_for_gdb_stop(gdb, alive, timeout: float) -> dict | None:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        for row in gdb.ctl.get_gdb_response(timeout_sec=0.5, raise_error_on_timeout=False):
-            if row.get("type") == "notify" and row.get("message") == "stopped":
-                return row["payload"]
-        if not alive():
-            return None
-    raise RuntimeError("timeout waiting for the guest to stop")
+def restore_transaction_snapshot(gdb, qmp: QMP, outcome: str):
+    if outcome != "FAULT":
+        gdb.close()
+        gdb = None
+    qmp.hmp(f"loadvm {SNAPSHOT}")
+    if gdb:
+        gdb.cli("detach")
+    return gdb
 
 
 def classify_observation(rows: list[dict], debugcon: bytes,
@@ -461,12 +460,7 @@ def execute_transaction(code: str, label: str, out: Path, *, timeout: float,
                 evidence["before_screenshot"] = str(before_path)
                 if outcome == "TIMEOUT":
                     evidence["timeout_screenshot"] = str(before_path)
-                gdb._mi("-exec-interrupt --all")
-                stopped = wait_for_gdb_stop(gdb, lambda: proc.poll() is None, 10)
-                if not stopped:
-                    raise RuntimeError("QEMU exited while stopping for rollback")
-            qmp.hmp(f"loadvm {SNAPSHOT}")
-            gdb.cli("detach")
+            gdb = restore_transaction_snapshot(gdb, qmp, outcome)
             time.sleep(2)
             vm_status = qmp.execute("query-status")
             if vm_status.get("status") != "running":
