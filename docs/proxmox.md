@@ -10,9 +10,9 @@ host loopback interface. No `--patch` run was made against this VM.
 The captured reports are:
 
 - [pf](proxmox/pf.md): `PATCH_CANDIDATE`, advisory only.
-- [danger](proxmox/danger.md): `HALT_FOR_DUMP`; `preempt_count=1` and
+- [danger](proxmox/danger.md): `HALT_FOR_DUMP`. `preempt_count=1` and
   `crash_lock` is held.
-- [coremem](proxmox/coremem.md): `HALT_FOR_DUMP`; the fault is in kernel
+- [coremem](proxmox/coremem.md): `HALT_FOR_DUMP`. The fault is in kernel
   `memset`.
 
 ## VM configuration
@@ -43,7 +43,7 @@ required for symbolization.
 
 The guest has `build-essential`, matching headers and debug symbols,
 `linux-modules-extra`, and `qemu-guest-agent`. The kernel has
-`CONFIG_FW_CFG_SYSFS=m`, `CONFIG_KEXEC=y`, and `CONFIG_PROC_VMCORE=y`; load the
+`CONFIG_FW_CFG_SYSFS=m`, `CONFIG_KEXEC=y`, and `CONFIG_PROC_VMCORE=y`. Load the
 firmware driver before a run:
 
 ```sh
@@ -76,7 +76,9 @@ exactly as shown because the Linux GDB helper reloads it by that name.
 
 The GDB stub and QMP socket stay on `proxmox-host`. The QMP socket is forwarded as
 a local Unix socket. The guest SSH forward uses the DHCP address returned by
-the guest agent, so no guest address is stored here.
+the guest agent, so no guest address is stored here. The controller and these
+commands expect `proxmox-host` to be an SSH configuration alias for the
+hypervisor.
 
 ```sh
 GUEST_IP="$(ssh proxmox-host 'qm guest cmd 106 network-get-interfaces' |
@@ -120,7 +122,7 @@ ssh -p 2222 -i ~/.ssh/id_ed25519 -l guest 127.0.0.1 \
 ```
 
 Use `danger` or `coremem` for the other recorded cases. The trigger name passed
-to `--trigger` is report metadata; the matching command sent to `/proc/crash`
+to `--trigger` is report metadata. The matching command sent to `/proc/crash`
 causes the fault. Attach mode rejects `--patch`.
 
 While the guest is stopped at the breakpoint, the agent sends only
@@ -134,7 +136,7 @@ analyzed locally with drgn, then deleted on both machines.
   disabled and the `vmlinux`, headers, and module must match the running kernel.
 - `agent/gdb_helpers.py` loads the Linux GDB helper components needed for
   register access and module text symbols. Its module section indices match
-  the 6.8 headers used here; other kernel versions need verification.
+  the 6.8 headers used here. Other kernel versions need verification.
 - The attach report does not collect a serial log tail. It records GDB state,
   a QMP memory dump, and drgn's backtrace, task states, locks, and kernel log.
 - The guest has 2 GiB RAM, so each uncompressed memory dump is about 2 GiB.

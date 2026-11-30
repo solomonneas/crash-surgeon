@@ -46,7 +46,7 @@ and this guest runs from an initramfs only). Guest uptime does not advance
 while the agent holds the VM, so "uptime kept counting" proves only that there
 was no reboot.
 
-- **TempleOS track status:** ZealOS #DE and #GP capture and rollback pass; visible post-restore output and the #UD HolyC trigger remain unresolved.
+- **TempleOS track status:** ZealOS #DE and #GP capture and rollback pass. Visible post-restore output and the #UD HolyC trigger remain unresolved.
 
 ## Quick start
 

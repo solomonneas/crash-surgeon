@@ -1,6 +1,11 @@
 build/
 third_party/
 .venv/
+.env
+.env.*
+!.env.example
+.claude/
+.codex/
 __pycache__/
 *.o
 *.ko
