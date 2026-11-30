@@ -1,12 +1,50 @@
 # crash-surgeon
 
-Catch a fatal Linux kernel fault from outside the guest, explain it, and
-(later, behind a flag) repair it live. A learning project inspired by the
-"Ring -1 Kernel Surgeon" in [alesha-pro/llm.asm](https://github.com/alesha-pro/llm.asm),
-rebuilt on QEMU/KVM + GDB stub so it runs on Intel hosts. Design and prior
-art: [docs/design.md](docs/design.md).
-Diagrams (open in a browser): [overview](docs/visuals/overview.html) and
-[decisions and surgery](docs/visuals/decisions-and-surgery.html).
+> A ring -1 fault lab for Linux, QEMU/KVM, ZealOS, and HolyC.
+
+`crash-surgeon` freezes disposable virtual machines at the boundary between a
+guest fault and its operating system's response. Host-side tools collect the
+machine state, apply deterministic safety rules, and either preserve the crash
+or restore a known-good execution point.
+
+## What this is
+
+The Linux track captures fatal kernel faults through QEMU's GDB stub, adds a
+pre-oops memory dump and drgn analysis, and can apply a narrowly validated,
+opt-in live repair. The default remains observe-only, and unsafe contexts stop
+for evidence instead of resuming.
+
+The ZealOS track runs bounded HolyC experiments as snapshot transactions. It
+classifies normal completion, selected CPU exceptions, and timeouts outside the
+guest, then restores the snapshot and proves that the restored shell executed
+an independent recovery nonce.
+
+The project was inspired by the "Ring -1 Kernel Surgeon" in
+[alesha-pro/llm.asm](https://github.com/alesha-pro/llm.asm) and rebuilt around
+QEMU/KVM, GDB, and QMP for Intel hosts. See [the design and prior
+art](docs/design.md), plus the supplemental [system
+overview](docs/visuals/overview.html) and [decision and surgery
+visual](docs/visuals/decisions-and-surgery.html).
+
+## HolyC in this project
+
+HolyC is the C-like interactive systems language used by
+[TempleOS](https://templeos.org/) and its modernized
+[ZealOS](https://zeal-operating-system.github.io/ZealOS-wiki/) fork. These
+systems use one ring-0 address space, without a user/kernel isolation boundary
+inside the guest.
+
+The runner accepts one validated line of at most 512 keyboard-supported
+characters. It types the snippet through QMP with a private completion emitter
+appended before Enter, while host-side GDB breakpoints watch selected IDT
+handlers. The result is classified as `COMPLETED`, `FAULT`, or `TIMEOUT`.
+Every classified outcome performs a checked snapshot restore and must emit a
+separate recovery nonce through QEMU debugcon before the run succeeds.
+
+Those input limits bound keyboard automation. They are not a security sandbox.
+The disposable VM and its restored snapshot are the containment boundary. See
+[the ZealOS and HolyC runbook](docs/temple.md) for setup, image integrity,
+evidence, and limitations.
 
 ## Status
 
