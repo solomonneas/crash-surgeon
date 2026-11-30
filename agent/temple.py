@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import os
 import random
@@ -32,6 +33,7 @@ TRIGGERS = {
     "ud": "U0 temple_ud(){asm{DU8 0x0F,0x0B; } };temple_ud();",
     "gp": "*0x0000800000000000(U8 *)=1;",
 }
+EXPECTED_VECTORS = {"de": 0, "ud": 6, "gp": 13}
 
 
 def normalize_experiment_code(code: str) -> str:
@@ -280,9 +282,41 @@ def classify_observation(rows: list[dict], debugcon: bytes,
         if (row.get("type") == "notify" and row.get("message") == "stopped" and
                 row.get("payload", {}).get("reason") == "breakpoint-hit"):
             return "FAULT", row["payload"]
-    if done_token in debugcon:
+    if done_token and done_token in debugcon:
         return "COMPLETED", None
     return None, None
+
+
+def debugcon_bytes(path: Path) -> bytes:
+    return path.read_bytes() if path.exists() else b""
+
+
+def debugcon_command(name: str, token: bytes) -> str:
+    writes = " ".join(f"OutU8(0xE9,{byte});" for byte in token)
+    return f"U0 {name}(){{{writes}}};{name}();"
+
+
+def wait_for_transaction_outcome(gdb, proc, debugcon_path: Path,
+                                 done_token: bytes, timeout: float) -> tuple[str, dict | None, float]:
+    started = time.monotonic()
+    deadline = started + timeout
+    while time.monotonic() < deadline:
+        rows = gdb.ctl.get_gdb_response(timeout_sec=0.1, raise_error_on_timeout=False)
+        outcome, stop = classify_observation(rows, debugcon_bytes(debugcon_path), done_token)
+        if outcome:
+            return outcome, stop, time.monotonic() - started
+        if proc.poll() is not None:
+            raise RuntimeError(f"QEMU exited during the experiment with status {proc.returncode}")
+    return "TIMEOUT", None, time.monotonic() - started
+
+
+def wait_for_token(path: Path, token: bytes, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if token in debugcon_bytes(path):
+            return True
+        time.sleep(0.1)
+    return token in debugcon_bytes(path)
 
 
 def report_fault(gdb, qmp: QMP, vector: int, handler: int, base: Path) -> dict:
@@ -339,18 +373,18 @@ def render_transaction_report(evidence: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def run(trigger: str, out: Path) -> dict:
+def execute_transaction(code: str, label: str, out: Path, *, timeout: float,
+                        completion_required: bool, source_kind: str) -> dict:
     if not DISK.exists():
         raise FileNotFoundError(f"run make temple-install first: {DISK}")
-    if trigger not in TRIGGERS:
-        raise ValueError(f"unknown trigger {trigger!r}")
     out.mkdir(parents=True, exist_ok=True)
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-    base = out / f"{stamp}-{trigger}"
+    base = out / f"{stamp}-{label}"
     with tempfile.TemporaryDirectory(prefix="temple-run-") as temp:
         qmp_path = Path(temp) / "qmp.sock"
-        debugcon_path = out / f"{stamp}-{trigger}.debugcon.log"
+        debugcon_path = out / f"{stamp}-{label}.debugcon.log"
         nonce = f"{random.getrandbits(32):08X}"
+        done_token = f"DONE{nonce}\n".encode()
         alive_token = f"OK{nonce}\n"
         gdb_port = free_port()
         proc = subprocess.Popen(qemu_command(DISK, qmp_path, gdb_port, True, boot_cd=False,
@@ -387,70 +421,76 @@ def run(trigger: str, out: Path) -> dict:
             time.sleep(1)
             qmp.key("alt-shift-a")
             time.sleep(0.5)
-            print("Saving pre-fault snapshot", flush=True)
+            print("Saving pre-transaction snapshot", flush=True)
             qmp.hmp(f"savevm {SNAPSHOT}")
-            qmp.text(TRIGGERS[trigger] + "\n")
-            qmp.screenshot(Path(temp) / "typed.png")
-            print(f"Waiting for {trigger} exception", flush=True)
-            try:
-                stop = wait_for_gdb_stop(gdb, lambda: proc.poll() is None, 45)
-            except RuntimeError:
-                qmp.screenshot(base.with_suffix(".timeout.png"))
-                raise
-            if not stop or stop.get("reason") != "breakpoint-hit":
-                raise RuntimeError(f"guest did not stop at an exception handler: {stop}")
-            handler_rip = regs_from_gdb(gdb).get("rip")
-            vector = next((v for v, addr in handlers.items() if addr == handler_rip), None)
-            if vector is None:
-                # GDB reports the trap breakpoint one byte past an x86 instruction
-                # only for software traps; hardware execution breakpoints are exact.
-                vector = next((v for v, addr in handlers.items() if addr == (handler_rip & ~0xF)), None)
-            if vector is None:
-                raise RuntimeError(f"stopped at {handler_rip!r}, not one of {handlers}")
-            evidence = report_fault(gdb, qmp, vector, handlers[vector], base)
+            injection_started = time.monotonic()
+            qmp.text(code + "\n")
+            if completion_required:
+                qmp.text(debugcon_command("temple_done", done_token) + "\n")
+            injection_seconds = time.monotonic() - injection_started
+            print(f"Waiting for {label} transaction outcome", flush=True)
+            outcome, stop, execution_seconds = wait_for_transaction_outcome(
+                gdb, proc, debugcon_path, done_token if completion_required else b"", timeout)
+            evidence = {
+                "label": label,
+                "source_kind": source_kind,
+                "code": code,
+                "code_sha256": hashlib.sha256(code.encode()).hexdigest(),
+                "timeout_seconds": timeout,
+                "timings": {"keyboard_injection": injection_seconds, "execution": execution_seconds},
+                "outcome": outcome,
+                "done_verified": outcome == "COMPLETED" and done_token in debugcon_bytes(debugcon_path),
+            }
+            if source_kind == "fixed-trigger":
+                evidence.update({"trigger": label, "trigger_code": code})
+            if outcome == "FAULT":
+                if not stop or stop.get("reason") != "breakpoint-hit":
+                    raise RuntimeError(f"guest did not stop at an exception handler: {stop}")
+                handler_rip = regs_from_gdb(gdb).get("rip")
+                vector = next((v for v, addr in handlers.items() if addr == handler_rip), None)
+                if vector is None:
+                    vector = next((v for v, addr in handlers.items()
+                                   if addr == (handler_rip & ~0xF)), None)
+                if vector is None:
+                    raise RuntimeError(f"stopped at {handler_rip!r}, not one of {handlers}")
+                evidence.update(report_fault(gdb, qmp, vector, handlers[vector], base))
+                evidence["before_screenshot"] = evidence["fault_screenshot"]
+            else:
+                before_path = base.with_suffix(".completed.png" if outcome == "COMPLETED" else ".timeout.png")
+                qmp.screenshot(before_path)
+                evidence["before_screenshot"] = str(before_path)
+                if outcome == "TIMEOUT":
+                    evidence["timeout_screenshot"] = str(before_path)
+                gdb._mi("-exec-interrupt --all")
+                stopped = wait_for_gdb_stop(gdb, lambda: proc.poll() is None, 10)
+                if not stopped:
+                    raise RuntimeError("QEMU exited while stopping for rollback")
             qmp.hmp(f"loadvm {SNAPSHOT}")
             gdb.cli("detach")
             time.sleep(2)
-            alive = " ".join(f"OutU8(0xE9,{byte});" for byte in alive_token.encode())
-            qmp.text(f"U0 temple_alive(){{{alive}}};temple_alive();\n", interval=0.2)
+            vm_status = qmp.execute("query-status")
+            if vm_status.get("status") != "running":
+                qmp.execute("cont")
+            qmp.text(debugcon_command("temple_alive", alive_token.encode()) + "\n", interval=0.2)
             alive_path = base.with_suffix(".alive.png")
-            deadline = time.monotonic() + 15
-            while time.monotonic() < deadline:
-                if debugcon_path.exists() and alive_token.encode() in debugcon_path.read_bytes():
-                    break
-                time.sleep(0.1)
-            output_verified = (debugcon_path.exists() and
-                               alive_token.encode() in debugcon_path.read_bytes())
+            output_verified = wait_for_token(debugcon_path, alive_token.encode(), 15)
             time.sleep(2)
             vm_status = qmp.execute("query-status")
             qmp.screenshot(alive_path)
-            if vm_status.get("status") != "running":
-                raise RuntimeError(f"guest did not resume after rollback: {vm_status}")
-            evidence.update({"trigger": trigger, "trigger_code": TRIGGERS[trigger],
-                             "breakpoints": {str(k): f"0x{v:x}" for k, v in handlers.items()},
-                             "snapshot": SNAPSHOT, "rolled_back": True, "alive": True,
+            evidence.update({"breakpoints": {str(k): f"0x{v:x}" for k, v in handlers.items()},
+                             "snapshot": SNAPSHOT, "rolled_back": True,
+                             "alive": vm_status.get("status") == "running",
                              "alive_verified": output_verified, "alive_token": alive_token.rstrip(),
                              "debugcon_log": str(debugcon_path),
                              "alive_qmp_status": vm_status,
                              "alive_screenshot": str(alive_path)})
+            evidence["json_report"] = str(base.with_suffix(".json"))
+            evidence["markdown_report"] = str(base.with_suffix(".md"))
             base.with_suffix(".json").write_text(json.dumps(evidence, indent=2) + "\n")
-            lines = [f"# ZealOS {evidence['vector_name']} report", "",
-                     f"- Trigger: `{trigger}`: `{TRIGGERS[trigger]}`",
-                     f"- Vector: `{vector}` ({VECTORS[vector]})",
-                     f"- Error code: `0x{evidence['error_code']:x}`",
-                     f"- Handler RIP: `0x{evidence['handler_rip']:x}`",
-                     f"- Fault RIP: `0x{evidence['fault_rip']:x}`",
-                     f"- Snapshot restored: `{SNAPSHOT}`",
-                     f"- QEMU running after restore: `{evidence['alive']}`",
-                     f"- Alive token verified through debugcon: `{evidence['alive_verified']}`",
-                     f"- Fault screenshot: `{evidence['fault_screenshot']}`",
-                     f"- Alive screenshot: `{evidence['alive_screenshot']}`", "",
-                     "## Registers", "", "```json", json.dumps(evidence["registers"], indent=2), "```", "",
-                     "## Faulting instruction", "", "```", evidence["instruction_bytes"],
-                     *[f"0x{i['address']:x}: {i['bytes']}  {i['mnemonic']} {i['op_str']}".rstrip()
-                       for i in evidence["disassembly"]], "```", ""]
-            base.with_suffix(".md").write_text("\n".join(lines))
-            print(f"{trigger}: caught {vector} / rolled back / alive -> {base.with_suffix('.md')}")
+            base.with_suffix(".md").write_text(render_transaction_report(evidence))
+            if not evidence["alive"] or not evidence["alive_verified"]:
+                raise RuntimeError(f"guest did not recover after rollback: {vm_status}")
+            print(f"{label}: {outcome.lower()} / rolled back / alive -> {base.with_suffix('.md')}")
             return evidence
         finally:
             if gdb:
@@ -458,6 +498,20 @@ def run(trigger: str, out: Path) -> dict:
             qmp.close()
             proc.terminate()
             proc.wait(timeout=15)
+
+
+def run(trigger: str, out: Path) -> dict:
+    if trigger not in TRIGGERS:
+        raise ValueError(f"unknown trigger {trigger!r}")
+    result = execute_transaction(
+        TRIGGERS[trigger], trigger, out, timeout=45,
+        completion_required=False, source_kind="fixed-trigger")
+    if result["outcome"] != "FAULT":
+        raise RuntimeError(f"expected {trigger} to fault, got {result['outcome']}")
+    expected = EXPECTED_VECTORS[trigger]
+    if result["vector"] != expected:
+        raise RuntimeError(f"{trigger}: vector {result['vector']} != {expected}")
+    return result
 
 
 def main(argv=None) -> int:

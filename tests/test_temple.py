@@ -1,4 +1,6 @@
 import unittest
+from pathlib import Path
+from unittest import mock
 
 from agent import temple
 
@@ -125,6 +127,36 @@ class TransactionReportTests(unittest.TestCase):
         self.assertIn("# ZealOS transaction: TIMEOUT", report)
         self.assertIn("No completion marker or selected CPU exception was observed", report)
         self.assertNotIn("hung", report.lower())
+
+
+class FixedTriggerTransactionTests(unittest.TestCase):
+    def transaction_result(self, outcome="FAULT", vector=0):
+        return {"outcome": outcome, "vector": vector, "rolled_back": True,
+                "alive": True, "alive_verified": True}
+
+    def test_run_uses_shared_transaction_engine(self):
+        result = self.transaction_result()
+        out = Path("/tmp/temple-test")
+        with mock.patch.object(temple, "execute_transaction", return_value=result) as execute:
+            actual = temple.run("de", out)
+
+        self.assertIs(actual, result)
+        execute.assert_called_once_with(
+            temple.TRIGGERS["de"], "de", out, timeout=45,
+            completion_required=False, source_kind="fixed-trigger",
+        )
+
+    def test_run_rejects_non_fault_outcome(self):
+        result = self.transaction_result(outcome="COMPLETED")
+        with mock.patch.object(temple, "execute_transaction", return_value=result):
+            with self.assertRaisesRegex(RuntimeError, "expected de to fault"):
+                temple.run("de", Path("/tmp/temple-test"))
+
+    def test_run_rejects_wrong_fault_vector(self):
+        result = self.transaction_result(vector=6)
+        with mock.patch.object(temple, "execute_transaction", return_value=result):
+            with self.assertRaisesRegex(RuntimeError, "vector 6 != 0"):
+                temple.run("de", Path("/tmp/temple-test"))
 
 
 if __name__ == "__main__":
