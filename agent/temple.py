@@ -274,6 +274,17 @@ def wait_for_gdb_stop(gdb, alive, timeout: float) -> dict | None:
     raise RuntimeError("timeout waiting for the guest to stop")
 
 
+def classify_observation(rows: list[dict], debugcon: bytes,
+                         done_token: bytes) -> tuple[str | None, dict | None]:
+    for row in rows:
+        if (row.get("type") == "notify" and row.get("message") == "stopped" and
+                row.get("payload", {}).get("reason") == "breakpoint-hit"):
+            return "FAULT", row["payload"]
+    if done_token in debugcon:
+        return "COMPLETED", None
+    return None, None
+
+
 def report_fault(gdb, qmp: QMP, vector: int, handler: int, base: Path) -> dict:
     regs = regs_from_gdb(gdb)
     handler_rsp = regs.get("rsp", 0)
@@ -290,6 +301,42 @@ def report_fault(gdb, qmp: QMP, vector: int, handler: int, base: Path) -> dict:
             "handler_rip": handler, "fault_rip": fault_rip, "handler_rsp": handler_rsp,
             "registers": {k: f"0x{v:x}" for k, v in regs.items()}, "instruction_bytes": code.hex(),
             "disassembly": instructions, "fault_screenshot": str(base.with_suffix(".fault.png"))}
+
+
+def render_transaction_report(evidence: dict) -> str:
+    outcome = evidence["outcome"]
+    timings = evidence.get("timings", {})
+    lines = [f"# ZealOS transaction: {outcome}", "",
+             f"- Source: `{evidence['source_kind']}`",
+             f"- Code SHA-256: `{evidence['code_sha256']}`",
+             f"- Timeout: `{evidence['timeout_seconds']}s`",
+             f"- Snapshot restored: `{evidence['rolled_back']}`",
+             f"- Completion token verified: `{evidence.get('done_verified', False)}`",
+             f"- Recovery token verified: `{evidence['alive_verified']}`",
+             f"- Debugcon log: `{evidence['debugcon_log']}`",
+             f"- Before-rollback screenshot: `{evidence['before_screenshot']}`",
+             f"- Recovery screenshot: `{evidence['alive_screenshot']}`", "",
+             "## Submitted code", "", "```c", evidence["code"], "```", "",
+             "## Timings", "",
+             f"- Keyboard injection: `{timings.get('keyboard_injection', 0):.2f}s`",
+             f"- Execution: `{timings.get('execution', 0):.2f}s`"]
+    if outcome == "FAULT":
+        lines += ["", "## Fault", "",
+                  f"- Vector: `{evidence['vector']}` ({evidence['vector_name']})",
+                  f"- Fault RIP: `0x{evidence['fault_rip']:x}`",
+                  f"- Fault screenshot: `{evidence['fault_screenshot']}`", "",
+                  "### Registers", "", "```json",
+                  json.dumps(evidence["registers"], indent=2), "```", "",
+                  "### Faulting instruction", "", "```",
+                  evidence["instruction_bytes"]]
+        lines += [f"0x{item['address']:x}: {item['bytes']}  {item['mnemonic']} {item['op_str']}".rstrip()
+                  for item in evidence["disassembly"]]
+        lines += ["```"]
+    elif outcome == "TIMEOUT":
+        lines += ["", "## Timeout", "",
+                  "No completion marker or selected CPU exception was observed before the timeout.", "",
+                  f"- Timeout screenshot: `{evidence['timeout_screenshot']}`"]
+    return "\n".join(lines) + "\n"
 
 
 def run(trigger: str, out: Path) -> dict:

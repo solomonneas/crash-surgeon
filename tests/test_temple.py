@@ -45,5 +45,87 @@ class ExperimentTimeoutTests(unittest.TestCase):
             temple.validate_experiment_timeout(301)
 
 
+class ObservationTests(unittest.TestCase):
+    def test_returns_no_outcome_without_a_stop_or_marker(self):
+        self.assertEqual(temple.classify_observation([], b"", b"DONE123\n"), (None, None))
+
+    def test_completion_marker_classifies_completed(self):
+        self.assertEqual(
+            temple.classify_observation([], b"noise\nDONE123\n", b"DONE123\n"),
+            ("COMPLETED", None),
+        )
+
+    def test_breakpoint_stop_classifies_fault(self):
+        stop = {"reason": "breakpoint-hit", "frame": {"addr": "0x1234"}}
+        rows = [{"type": "notify", "message": "stopped", "payload": stop}]
+
+        self.assertEqual(temple.classify_observation(rows, b"", b"DONE123\n"), ("FAULT", stop))
+
+    def test_fault_wins_when_marker_and_stop_arrive_together(self):
+        stop = {"reason": "breakpoint-hit"}
+        rows = [{"type": "notify", "message": "stopped", "payload": stop}]
+
+        self.assertEqual(
+            temple.classify_observation(rows, b"DONE123\n", b"DONE123\n"),
+            ("FAULT", stop),
+        )
+
+
+class TransactionReportTests(unittest.TestCase):
+    def evidence(self, outcome):
+        return {
+            "outcome": outcome,
+            "source_kind": "inline",
+            "code": "I64 answer=40+2;",
+            "code_sha256": "abc123",
+            "timeout_seconds": 30,
+            "timings": {"keyboard_injection": 1.25, "execution": 0.5},
+            "snapshot": temple.SNAPSHOT,
+            "rolled_back": True,
+            "done_verified": outcome == "COMPLETED",
+            "alive_verified": True,
+            "debugcon_log": "/tmp/debugcon.log",
+            "before_screenshot": "/tmp/before.png",
+            "alive_screenshot": "/tmp/alive.png",
+        }
+
+    def test_completed_report_contains_transaction_evidence(self):
+        report = temple.render_transaction_report(self.evidence("COMPLETED"))
+
+        self.assertIn("# ZealOS transaction: COMPLETED", report)
+        self.assertIn("abc123", report)
+        self.assertIn("Keyboard injection: `1.25s`", report)
+        self.assertIn("Snapshot restored: `True`", report)
+        self.assertIn("Recovery token verified: `True`", report)
+
+    def test_fault_report_contains_exception_evidence(self):
+        evidence = self.evidence("FAULT")
+        evidence.update({
+            "vector": 6,
+            "vector_name": "#UD invalid opcode",
+            "fault_rip": 0x1234,
+            "instruction_bytes": "0f0b",
+            "disassembly": [{"address": 0x1234, "bytes": "0f0b", "mnemonic": "ud2", "op_str": ""}],
+            "registers": {"rip": "0x1234"},
+            "fault_screenshot": "/tmp/fault.png",
+        })
+
+        report = temple.render_transaction_report(evidence)
+
+        self.assertIn("# ZealOS transaction: FAULT", report)
+        self.assertIn("Vector: `6` (#UD invalid opcode)", report)
+        self.assertIn("0x1234: 0f0b  ud2", report)
+
+    def test_timeout_report_describes_missing_observations(self):
+        evidence = self.evidence("TIMEOUT")
+        evidence["timeout_screenshot"] = "/tmp/timeout.png"
+
+        report = temple.render_transaction_report(evidence)
+
+        self.assertIn("# ZealOS transaction: TIMEOUT", report)
+        self.assertIn("No completion marker or selected CPU exception was observed", report)
+        self.assertNotIn("hung", report.lower())
+
+
 if __name__ == "__main__":
     unittest.main()
