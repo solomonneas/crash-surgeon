@@ -134,7 +134,7 @@ flowchart TD
     Lock{"drgn reports a held<br/>module lock, if available?"}
     Core{"Fault in core kernel text?"}
     Bug{"drgn reports a BUG table<br/>entry, if available?"}
-    Supported{"Instruction has a<br/>validated repair?"}
+    Supported{"Supported repair passes<br/>Capstone validation?"}
     Halt["HALT_FOR_DUMP"]
     Rules["Rules approve<br/>PATCH_CANDIDATE"]
     Model{"Optional model enabled?"}
@@ -145,8 +145,8 @@ flowchart TD
     Observe["Observe-only: resume without mutation<br/>after detach, then report"]
     Native["Resume Linux without mutation"]
     Freeze["Stop VM and preserve evidence"]
-    Validate["Capstone validates candidate before write<br/>Write and read back exact bytes"]
-    Resume["Restore saved registers<br/>ring-0 iret and health check"]
+    Write["Write proposed bytes<br/>Read back exact bytes"]
+    Resume["Restore saved vCPU register state<br/>Resume at repaired RIP and check health"]
 
     Start --> Hook
     Hook -->|"No, fixed up or handled"| Handled
@@ -182,8 +182,8 @@ flowchart TD
     HaltMode -->|"Yes"| Freeze
     Candidate --> CandidateMode
     CandidateMode -->|"No"| Observe
-    CandidateMode -->|"Yes"| Validate
-    Validate --> Resume
+    CandidateMode -->|"Yes"| Write
+    Write --> Resume
 ```
 
 ## Linux live-repair sequence
@@ -210,7 +210,13 @@ sequenceDiagram
         QMP-->>drgn: ELF memory image with VMCOREINFO
         drgn-->>Surgeon: Backtrace, locks, tasks, and printk evidence
     end
-    Surgeon->>Surgeon: Apply deterministic gates and optional model veto
+    Surgeon->>Surgeon: Apply deterministic safety gates
+    opt Rules find a supported repair
+        Surgeon->>Surgeon: Capstone validates candidate bytes
+        opt Model decider enabled
+            Surgeon->>Surgeon: Model may veto, never authorize
+        end
+    end
 
     alt Observe-only run
         Surgeon->>GDB: Detach and resume without mutation
@@ -222,10 +228,9 @@ sequenceDiagram
     else --patch and PASS_TO_LINUX
         Surgeon->>GDB: Detach and resume without mutation
     else --patch and PATCH_CANDIDATE
-        Surgeon->>Surgeon: Capstone validates candidate before write
         Surgeon->>GDB: Write proposed instruction bytes
         GDB-->>Surgeon: Read back exact bytes
-        Surgeon->>GDB: Restore saved registers and ring-0 iret frame
+        Surgeon->>GDB: Restore saved vCPU register state
         GDB->>Guest: Resume at repaired instruction
         Guest-->>Surgeon: SURVIVED and second-call health check
     end
@@ -268,9 +273,12 @@ stateDiagram-v2
     PrimaryError --> ProvisionalEvidence
 
     ProvisionalEvidence: Write classification and current evidence
-    ProvisionalEvidence --> Restore: Write succeeds
+    ProvisionalEvidence --> SnapshotAvailable: Write succeeds
     ProvisionalEvidence --> EvidenceWriteError: Write fails; remember error
-    EvidenceWriteError --> Restore: Rollback still required
+    EvidenceWriteError --> SnapshotAvailable: Continue transaction cleanup
+    state SnapshotAvailable <<choice>>
+    SnapshotAvailable --> Restore: Snapshot was saved
+    SnapshotAvailable --> FinalReport: Save failed; no rollback possible
     Restore: checked HMP loadvm
     Restore --> RollbackError: Restore failed
     Restore --> Recovery: Snapshot restored
@@ -280,18 +288,18 @@ stateDiagram-v2
     Recovery --> FinalReport: Exact nonce observed
     Recovery --> RecoveryError: Missing nonce or bad QMP state
     RecoveryError --> FinalReport: Record recovery error
+    RollbackError --> FinalReport: Record rollback error
     FinalReport: Finalize JSON and Markdown with collected artifacts
     FinalReport --> FinalEvidenceError: Final write fails
     FinalReport --> FailureCheck: Final write succeeds
 
     state FailureCheck <<choice>>
-    FailureCheck --> FailureEvidence: Primary, evidence, or recovery error
+    FailureCheck --> FailureEvidence: Primary, evidence, rollback, or recovery error
     FailureCheck --> [*]: Exit zero with classified outcome
 
-    NoSnapshotError --> FailureEvidence
-    RollbackError --> FailureEvidence
-    FinalEvidenceError --> FailureEvidence
-    FailureEvidence: Preserve available evidence and error phase
+    NoSnapshotError --> ProvisionalEvidence
+    FinalEvidenceError --> [*]: Exit nonzero; reports may be partial or absent
+    FailureEvidence: Preserve available evidence and recorded error phases
     FailureEvidence --> [*]: Exit nonzero
 ```
 

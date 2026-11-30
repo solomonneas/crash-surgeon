@@ -147,7 +147,7 @@ Use participants `Guest`, `QEMU`, `GDB`, `Surgeon`, `QMP`, and `drgn`. Show:
 - Trigger, hardware breakpoint, register and instruction capture.
 - Pre-oops dump creation and drgn inspection.
 - An `alt` block for observe-only, unsafe halt, and approved patch.
-- Patch disassembly validation, read-back verification, saved-register restoration, hand-made ring-0 `iret`, resume, `SURVIVED`, and health check.
+- Patch disassembly validation before model evaluation, read-back verification, saved vCPU register restoration, resume at the repaired instruction, `SURVIVED`, and health check.
 
 - [ ] **Step 5: Add `## ZealOS and HolyC transaction lifecycle` with a Mermaid state diagram**
 
