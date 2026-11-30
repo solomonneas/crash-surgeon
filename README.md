@@ -66,7 +66,7 @@ make report T=pf # agent on one trigger (observe only), prints the report path
 .venv/bin/python agent/surgeon.py --trigger pf --patch   # live surgery
 make check        # M1-M3 acceptance: 5 observe-only runs + 5 --patch runs
 make temple-check # ZealOS #DE, #UD, and #GP rollback acceptance
-make temple-experiment-check # completed HolyC transaction and rollback acceptance
+make temple-experiment-check # completed, faulted, and timed-out HolyC transactions
 .venv/bin/python agent/eval.py collect   # M4: boot all 19 cases, cache evidence
 .venv/bin/python agent/eval.py score [--think] [--model TAG]   # needs Ollama
 make run          # interactive shell; try: sh -c 'echo pf > /proc/crash'

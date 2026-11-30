@@ -34,6 +34,7 @@ TRIGGERS = {
     "gp": "*0x0000800000000000(U8 *)=1;",
 }
 EXPECTED_VECTORS = {"de": 0, "ud": 6, "gp": 13}
+COMPLETION_DRAIN_SECONDS = 0.25
 
 
 def normalize_experiment_code(code: str) -> str:
@@ -265,11 +266,18 @@ def regs_from_gdb(gdb) -> dict[str, int]:
     return out
 
 
+def checked_hmp(qmp: QMP, command: str) -> str:
+    response = qmp.hmp(command) or ""
+    if response.strip():
+        raise RuntimeError(f"HMP {command!r} failed: {response.strip()}")
+    return response
+
+
 def restore_transaction_snapshot(gdb, qmp: QMP, outcome: str):
     if outcome != "FAULT":
         gdb.close()
         gdb = None
-    qmp.hmp(f"loadvm {SNAPSHOT}")
+    checked_hmp(qmp, f"loadvm {SNAPSHOT}")
     if gdb:
         gdb.cli("detach")
     return gdb
@@ -291,8 +299,15 @@ def debugcon_bytes(path: Path) -> bytes:
 
 
 def debugcon_command(name: str, token: bytes) -> str:
-    writes = " ".join(f"OutU8(0xE9,{byte});" for byte in token)
-    return f"U0 {name}(){{{writes}}};{name}();"
+    if not token.endswith(b"\n") or b"\n" in token[:-1]:
+        raise ValueError("debugcon token must have one trailing newline")
+    text = token[:-1].decode("ascii")
+    return (f"U0 {name}(U8 *s){{while(*s)OutU8(0xE9,*s++);"
+            f"OutU8(0xE9,10);}};{name}(\"{text}\");")
+
+
+def emit_debugcon_token(qmp: QMP, token: bytes, interval: float = 0.2) -> None:
+    qmp.text(debugcon_command("temple_alive", token) + "\n", interval=interval)
 
 
 def wait_for_transaction_outcome(gdb, proc, debugcon_path: Path,
@@ -302,7 +317,19 @@ def wait_for_transaction_outcome(gdb, proc, debugcon_path: Path,
     while time.monotonic() < deadline:
         rows = gdb.ctl.get_gdb_response(timeout_sec=0.1, raise_error_on_timeout=False)
         outcome, stop = classify_observation(rows, debugcon_bytes(debugcon_path), done_token)
-        if outcome:
+        if outcome == "FAULT":
+            return outcome, stop, time.monotonic() - started
+        if outcome == "COMPLETED":
+            drain_deadline = min(deadline, time.monotonic() + COMPLETION_DRAIN_SECONDS)
+            while time.monotonic() < drain_deadline:
+                rows = gdb.ctl.get_gdb_response(
+                    timeout_sec=0.05, raise_error_on_timeout=False)
+                delayed, delayed_stop = classify_observation(rows, b"", b"")
+                if delayed == "FAULT":
+                    return delayed, delayed_stop, time.monotonic() - started
+                if proc.poll() is not None:
+                    raise RuntimeError(
+                        f"QEMU exited during the experiment with status {proc.returncode}")
             return outcome, stop, time.monotonic() - started
         if proc.poll() is not None:
             raise RuntimeError(f"QEMU exited during the experiment with status {proc.returncode}")
@@ -345,15 +372,19 @@ def render_transaction_report(evidence: dict) -> str:
              f"- Timeout: `{evidence['timeout_seconds']}s`",
              f"- Snapshot restored: `{evidence['rolled_back']}`",
              f"- Completion token verified: `{evidence.get('done_verified', False)}`",
-             f"- Recovery token verified: `{evidence['alive_verified']}`",
+             f"- Recovery token verified: `{evidence.get('alive_verified', False)}`",
              f"- Debugcon log: `{evidence['debugcon_log']}`",
-             f"- Before-rollback screenshot: `{evidence['before_screenshot']}`",
-             f"- Recovery screenshot: `{evidence['alive_screenshot']}`", "",
+             f"- Before-rollback screenshot: `{evidence.get('before_screenshot')}`",
+             f"- Recovery screenshot: `{evidence.get('alive_screenshot')}`", "",
              "## Submitted code", "", "```c", evidence["code"], "```", "",
              "## Timings", "",
              f"- Keyboard injection: `{timings.get('keyboard_injection', 0):.2f}s`",
              f"- Execution: `{timings.get('execution', 0):.2f}s`"]
-    if outcome == "FAULT":
+    errors = evidence.get("errors", {})
+    if errors:
+        lines += ["", "## Errors", ""]
+        lines += [f"- {phase}: `{message}`" for phase, message in errors.items()]
+    if outcome == "FAULT" and "vector" in evidence:
         lines += ["", "## Fault", "",
                   f"- Vector: `{evidence['vector']}` ({evidence['vector_name']})",
                   f"- Fault RIP: `0x{evidence['fault_rip']:x}`",
@@ -368,8 +399,16 @@ def render_transaction_report(evidence: dict) -> str:
     elif outcome == "TIMEOUT":
         lines += ["", "## Timeout", "",
                   "No completion marker or selected CPU exception was observed before the timeout.", "",
-                  f"- Timeout screenshot: `{evidence['timeout_screenshot']}`"]
+                  f"- Pre-rollback QMP state: `{json.dumps(evidence.get('timeout_qmp_status'))}`",
+                  f"- Timeout screenshot: `{evidence.get('timeout_screenshot')}`"]
     return "\n".join(lines) + "\n"
+
+
+def write_transaction_reports(base: Path, evidence: dict) -> None:
+    evidence["json_report"] = str(base.with_suffix(".json"))
+    evidence["markdown_report"] = str(base.with_suffix(".md"))
+    base.with_suffix(".json").write_text(json.dumps(evidence, indent=2) + "\n")
+    base.with_suffix(".md").write_text(render_transaction_report(evidence))
 
 
 def execute_transaction(code: str, label: str, out: Path, *, timeout: float,
@@ -421,70 +460,119 @@ def execute_transaction(code: str, label: str, out: Path, *, timeout: float,
             qmp.key("alt-shift-a")
             time.sleep(0.5)
             print("Saving pre-transaction snapshot", flush=True)
-            qmp.hmp(f"savevm {SNAPSHOT}")
-            injection_started = time.monotonic()
-            qmp.text(code + "\n")
-            if completion_required:
-                qmp.text(debugcon_command("temple_done", done_token) + "\n")
-            injection_seconds = time.monotonic() - injection_started
-            print(f"Waiting for {label} transaction outcome", flush=True)
-            outcome, stop, execution_seconds = wait_for_transaction_outcome(
-                gdb, proc, debugcon_path, done_token if completion_required else b"", timeout)
             evidence = {
                 "label": label,
                 "source_kind": source_kind,
                 "code": code,
                 "code_sha256": hashlib.sha256(code.encode()).hexdigest(),
                 "timeout_seconds": timeout,
-                "timings": {"keyboard_injection": injection_seconds, "execution": execution_seconds},
-                "outcome": outcome,
-                "done_verified": outcome == "COMPLETED" and done_token in debugcon_bytes(debugcon_path),
+                "timings": {"keyboard_injection": 0.0, "execution": 0.0},
+                "outcome": "ERROR",
+                "done_verified": False,
+                "done_token": done_token.decode().rstrip(),
+                "breakpoints": {str(k): f"0x{v:x}" for k, v in handlers.items()},
+                "snapshot": SNAPSHOT,
+                "rolled_back": False,
+                "alive": False,
+                "alive_verified": False,
+                "debugcon_log": str(debugcon_path),
+                "before_screenshot": None,
+                "alive_screenshot": None,
+                "errors": {},
             }
             if source_kind == "fixed-trigger":
                 evidence.update({"trigger": label, "trigger_code": code})
-            if outcome == "FAULT":
-                if not stop or stop.get("reason") != "breakpoint-hit":
-                    raise RuntimeError(f"guest did not stop at an exception handler: {stop}")
-                handler_rip = regs_from_gdb(gdb).get("rip")
-                vector = next((v for v, addr in handlers.items() if addr == handler_rip), None)
-                if vector is None:
-                    vector = next((v for v, addr in handlers.items()
-                                   if addr == (handler_rip & ~0xF)), None)
-                if vector is None:
-                    raise RuntimeError(f"stopped at {handler_rip!r}, not one of {handlers}")
-                evidence.update(report_fault(gdb, qmp, vector, handlers[vector], base))
-                evidence["before_screenshot"] = evidence["fault_screenshot"]
-            else:
-                before_path = base.with_suffix(".completed.png" if outcome == "COMPLETED" else ".timeout.png")
-                qmp.screenshot(before_path)
-                evidence["before_screenshot"] = str(before_path)
-                if outcome == "TIMEOUT":
-                    evidence["timeout_screenshot"] = str(before_path)
-            gdb = restore_transaction_snapshot(gdb, qmp, outcome)
-            time.sleep(2)
-            vm_status = qmp.execute("query-status")
-            if vm_status.get("status") != "running":
-                qmp.execute("cont")
-            qmp.text(debugcon_command("temple_alive", alive_token.encode()) + "\n", interval=0.2)
-            alive_path = base.with_suffix(".alive.png")
-            output_verified = wait_for_token(debugcon_path, alive_token.encode(), 15)
-            time.sleep(2)
-            vm_status = qmp.execute("query-status")
-            qmp.screenshot(alive_path)
-            evidence.update({"breakpoints": {str(k): f"0x{v:x}" for k, v in handlers.items()},
-                             "snapshot": SNAPSHOT, "rolled_back": True,
-                             "alive": vm_status.get("status") == "running",
-                             "alive_verified": output_verified, "alive_token": alive_token.rstrip(),
-                             "debugcon_log": str(debugcon_path),
-                             "alive_qmp_status": vm_status,
-                             "alive_screenshot": str(alive_path)})
-            evidence["json_report"] = str(base.with_suffix(".json"))
-            evidence["markdown_report"] = str(base.with_suffix(".md"))
-            base.with_suffix(".json").write_text(json.dumps(evidence, indent=2) + "\n")
-            base.with_suffix(".md").write_text(render_transaction_report(evidence))
-            if not evidence["alive"] or not evidence["alive_verified"]:
-                raise RuntimeError(f"guest did not recover after rollback: {vm_status}")
-            print(f"{label}: {outcome.lower()} / rolled back / alive -> {base.with_suffix('.md')}")
+            snapshot_saved = False
+            failures = {}
+            try:
+                checked_hmp(qmp, f"savevm {SNAPSHOT}")
+                snapshot_saved = True
+                injection_started = time.monotonic()
+                transaction_input = code
+                if completion_required:
+                    transaction_input += ";" + debugcon_command("temple_done", done_token)
+                qmp.text(transaction_input + "\n")
+                evidence["timings"]["keyboard_injection"] = time.monotonic() - injection_started
+                print(f"Waiting for {label} transaction outcome", flush=True)
+                outcome, stop, execution_seconds = wait_for_transaction_outcome(
+                    gdb, proc, debugcon_path,
+                    done_token if completion_required else b"", timeout)
+                evidence["outcome"] = outcome
+                evidence["timings"]["execution"] = execution_seconds
+                evidence["done_verified"] = (
+                    outcome == "COMPLETED" and done_token in debugcon_bytes(debugcon_path))
+                if outcome == "FAULT":
+                    if not stop or stop.get("reason") != "breakpoint-hit":
+                        raise RuntimeError(f"guest did not stop at an exception handler: {stop}")
+                    handler_rip = regs_from_gdb(gdb).get("rip")
+                    vector = next((v for v, addr in handlers.items() if addr == handler_rip), None)
+                    if vector is None:
+                        vector = next((v for v, addr in handlers.items()
+                                       if addr == (handler_rip & ~0xF)), None)
+                    if vector is None:
+                        raise RuntimeError(f"stopped at {handler_rip!r}, not one of {handlers}")
+                    evidence.update(report_fault(gdb, qmp, vector, handlers[vector], base))
+                    evidence["before_screenshot"] = evidence["fault_screenshot"]
+                else:
+                    if outcome == "TIMEOUT":
+                        evidence["timeout_qmp_status"] = qmp.execute("query-status")
+                    suffix = ".completed.png" if outcome == "COMPLETED" else ".timeout.png"
+                    before_path = base.with_suffix(suffix)
+                    evidence["before_screenshot"] = str(before_path)
+                    if outcome == "TIMEOUT":
+                        evidence["timeout_screenshot"] = str(before_path)
+                    qmp.screenshot(before_path)
+            except Exception as exc:
+                failures["primary"] = exc
+                evidence["errors"]["primary"] = f"{type(exc).__name__}: {exc}"
+            finally:
+                try:
+                    write_transaction_reports(base, evidence)
+                except Exception as exc:
+                    failures["evidence"] = exc
+                    evidence["errors"]["evidence"] = f"{type(exc).__name__}: {exc}"
+                if snapshot_saved:
+                    try:
+                        gdb = restore_transaction_snapshot(gdb, qmp, evidence["outcome"])
+                        evidence["rolled_back"] = True
+                    except Exception as exc:
+                        failures["rollback"] = exc
+                        evidence["errors"]["rollback"] = f"{type(exc).__name__}: {exc}"
+                if evidence["rolled_back"]:
+                    try:
+                        time.sleep(2)
+                        vm_status = qmp.execute("query-status")
+                        if vm_status.get("status") != "running":
+                            qmp.execute("cont")
+                        emit_debugcon_token(qmp, alive_token.encode(), interval=0.5)
+                        alive_path = base.with_suffix(".alive.png")
+                        evidence["alive_screenshot"] = str(alive_path)
+                        output_verified = wait_for_token(
+                            debugcon_path, alive_token.encode(), 15)
+                        time.sleep(2)
+                        vm_status = qmp.execute("query-status")
+                        qmp.screenshot(alive_path)
+                        evidence.update({
+                            "alive": vm_status.get("status") == "running",
+                            "alive_verified": output_verified,
+                            "alive_token": alive_token.rstrip(),
+                            "alive_qmp_status": vm_status,
+                        })
+                        if not evidence["alive"] or not evidence["alive_verified"]:
+                            raise RuntimeError(
+                                f"guest did not recover after rollback: {vm_status}")
+                    except Exception as exc:
+                        failures["recovery"] = exc
+                        evidence["errors"]["recovery"] = f"{type(exc).__name__}: {exc}"
+                write_transaction_reports(base, evidence)
+            if failures:
+                details = "; ".join(
+                    f"{phase}: {type(exc).__name__}: {exc}"
+                    for phase, exc in failures.items())
+                raise RuntimeError(details) from next(iter(failures.values()))
+            print(
+                f"{label}: {evidence['outcome'].lower()} / rolled back / alive -> "
+                f"{base.with_suffix('.md')}")
             return evidence
         finally:
             if gdb:

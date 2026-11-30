@@ -103,6 +103,10 @@ The runner assigns one of three outcomes:
   completion token was accepted.
 - `TIMEOUT` means neither observation arrived before the configured limit.
 
+The runner appends its completion emitter to the submitted shell line before
+pressing Enter. A fault therefore prevents that emitter from running without
+leaving a later keyboard command queued behind the stopped guest.
+
 All three outcomes restore the same pre-experiment QEMU snapshot. After the
 restore, the runner sends a separate HolyC function that writes a unique `OK`
 token to debugcon. A classified outcome is successful only when the guest is
@@ -111,9 +115,10 @@ running and this exact recovery token is present.
 Each run writes JSON and Markdown reports, the submitted code and its SHA-256,
 keyboard and execution timings, the debugcon log, and screenshots from before
 and after rollback. Fault reports also contain the exception vector, registers,
-faulting bytes, and disassembly. `make temple-experiment-check` runs the
-harmless `I64 temple_answer=40+2;` acceptance case and checks all evidence
-files.
+faulting bytes, and disassembly. `make temple-experiment-check` runs completed,
+#UD fault, and timeout cases. It checks rollback and recovery for all three,
+confirms queued completion input disappears after fault and timeout restores,
+and checks every evidence file.
 
 ## Limits
 

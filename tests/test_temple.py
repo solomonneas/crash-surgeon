@@ -1,6 +1,9 @@
 import contextlib
 import io
+import json
+import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -75,6 +78,56 @@ class ObservationTests(unittest.TestCase):
             ("FAULT", stop),
         )
 
+    def test_delayed_breakpoint_wins_over_completion_marker(self):
+        stop = {"reason": "breakpoint-hit", "frame": {"addr": "0x1234"}}
+        gdb = mock.Mock()
+        gdb.ctl.get_gdb_response.side_effect = [
+            [],
+            [{"type": "notify", "message": "stopped", "payload": stop}],
+        ]
+        proc = mock.Mock()
+        proc.poll.return_value = None
+
+        with mock.patch.object(temple, "debugcon_bytes", return_value=b"DONE123\n"):
+            outcome = temple.wait_for_transaction_outcome(
+                gdb, proc, Path("/tmp/debugcon"), b"DONE123\n", 1)
+
+        self.assertEqual(outcome[0:2], ("FAULT", stop))
+
+
+class SnapshotCommandTests(unittest.TestCase):
+    def test_checked_hmp_rejects_textual_error(self):
+        qmp = mock.Mock()
+        qmp.hmp.return_value = "Snapshot 'missing' does not exist"
+
+        with self.assertRaisesRegex(RuntimeError, "loadvm"):
+            temple.checked_hmp(qmp, "loadvm temple-pre-fault")
+
+    def test_checked_hmp_accepts_empty_success(self):
+        qmp = mock.Mock()
+        qmp.hmp.return_value = ""
+
+        self.assertEqual(temple.checked_hmp(qmp, "savevm temple-pre-fault"), "")
+
+    def test_debugcon_token_is_emitted_as_one_bounded_shell_command(self):
+        qmp = mock.Mock()
+
+        temple.emit_debugcon_token(qmp, b"OK\n", interval=0.3)
+
+        qmp.text.assert_called_once()
+        command = qmp.text.call_args.args[0]
+        self.assertLess(len(command), 160)
+        self.assertIn('"OK"', command)
+        self.assertEqual(command.count("\n"), 1)
+        self.assertEqual(qmp.text.call_args.kwargs, {"interval": 0.3})
+
+    def test_completion_marker_command_stays_below_editor_limit(self):
+        command = temple.debugcon_command("temple_done", b"DONE1234ABCD\n")
+
+        self.assertLess(len(command), 160)
+        self.assertIn('"DONE1234ABCD"', command)
+        self.assertIn("while", command)
+
 
 class SnapshotRestoreTests(unittest.TestCase):
     def test_completed_transaction_detaches_before_restore(self):
@@ -102,6 +155,138 @@ class SnapshotRestoreTests(unittest.TestCase):
         self.assertIs(remaining_gdb, gdb)
         self.assertEqual(calls, [f"loadvm {temple.SNAPSHOT}", "detach"])
         gdb.close.assert_not_called()
+
+    def test_restore_rejects_hmp_error_text(self):
+        gdb = mock.Mock()
+        qmp = mock.Mock()
+        qmp.hmp.return_value = "Snapshot 'temple-pre-fault' does not exist"
+
+        with self.assertRaisesRegex(RuntimeError, "loadvm"):
+            temple.restore_transaction_snapshot(gdb, qmp, "FAULT")
+
+
+class TransactionFailureTests(unittest.TestCase):
+    def execute_with_mocks(self, root, *, outcome="COMPLETED", screenshot_error=None,
+                           recovery_text_error=None, hmp_responses=None,
+                           report_write_side_effect=None):
+        disk = root / "disk.qcow2"
+        disk.touch()
+        out = root / "reports"
+        qmp = mock.Mock()
+        self.last_qmp = qmp
+        if hmp_responses is None:
+            qmp.hmp.return_value = ""
+        else:
+            qmp.hmp.side_effect = hmp_responses
+        if screenshot_error:
+            qmp.screenshot.side_effect = [screenshot_error, None]
+        qmp.execute.return_value = {"status": "running"}
+        if recovery_text_error:
+            qmp.text.side_effect = [None, recovery_text_error]
+        proc = mock.Mock()
+        proc.poll.return_value = None
+        gdb = mock.Mock()
+        fake_surgeon = types.SimpleNamespace(Gdb=mock.Mock(return_value=gdb))
+        patches = [
+            mock.patch.object(temple, "DISK", disk),
+            mock.patch.object(temple.subprocess, "Popen", return_value=proc),
+            mock.patch.object(temple, "QMP", return_value=qmp),
+            mock.patch.object(temple, "wait_for_screen", return_value="Selection: ZealOS U2 Quick Start"),
+            mock.patch.object(temple, "handler_map", return_value={0: 0x100, 6: 0x600,
+                                                                   13: 0x1300, 14: 0x1400}),
+            mock.patch.object(temple, "wait_for_transaction_outcome",
+                              return_value=(outcome, None, 0.25)),
+            mock.patch.object(temple, "wait_for_token", return_value=True),
+            mock.patch.object(temple, "debugcon_bytes", return_value=b""),
+            mock.patch.object(temple.time, "sleep"),
+            mock.patch.dict(sys.modules, {"surgeon": fake_surgeon}),
+        ]
+        if report_write_side_effect is not None:
+            patches.append(mock.patch.object(
+                temple, "write_transaction_reports",
+                side_effect=report_write_side_effect))
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            result = temple.execute_transaction(
+                "I64 answer=40+2;", "experiment", out, timeout=30,
+                completion_required=True, source_kind="test")
+        return result, qmp, out
+
+    def test_capture_failure_still_restores_and_writes_evidence(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            with self.assertRaisesRegex(RuntimeError, "capture failed"):
+                self.execute_with_mocks(root, screenshot_error=RuntimeError("capture failed"))
+
+            reports = list((root / "reports").glob("*.json"))
+            self.assertEqual(len(reports), 1)
+            evidence = json.loads(reports[0].read_text())
+            self.assertTrue(evidence["rolled_back"])
+            self.assertIn("capture failed", evidence["errors"]["primary"])
+
+    def test_recovery_injection_failure_is_recorded(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            with self.assertRaisesRegex(RuntimeError, "recovery injection failed"):
+                self.execute_with_mocks(
+                    root, recovery_text_error=RuntimeError("recovery injection failed"))
+
+            reports = list((root / "reports").glob("*.json"))
+            self.assertEqual(len(reports), 1)
+            evidence = json.loads(reports[0].read_text())
+            self.assertTrue(evidence["rolled_back"])
+            self.assertIn("recovery injection failed", evidence["errors"]["recovery"])
+
+    def test_save_failure_is_recorded_without_claiming_rollback(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            with self.assertRaisesRegex(RuntimeError, "savevm"):
+                self.execute_with_mocks(root, hmp_responses=["save failed"])
+
+            evidence = json.loads(next((root / "reports").glob("*.json")).read_text())
+            self.assertFalse(evidence["rolled_back"])
+            self.assertIn("savevm", evidence["errors"]["primary"])
+
+    def test_restore_failure_is_recorded_without_claiming_rollback(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            with self.assertRaisesRegex(RuntimeError, "loadvm"):
+                self.execute_with_mocks(root, hmp_responses=["", "restore failed"])
+
+            evidence = json.loads(next((root / "reports").glob("*.json")).read_text())
+            self.assertFalse(evidence["rolled_back"])
+            self.assertIn("loadvm", evidence["errors"]["rollback"])
+
+    def test_timeout_records_pre_restore_qmp_status(self):
+        with tempfile.TemporaryDirectory() as temp:
+            result, qmp, _ = self.execute_with_mocks(Path(temp), outcome="TIMEOUT")
+
+        self.assertEqual(result["timeout_qmp_status"], {"status": "running"})
+
+    def test_provisional_report_failure_does_not_skip_rollback(self):
+        with tempfile.TemporaryDirectory() as temp:
+            with self.assertRaisesRegex(RuntimeError, "disk full"):
+                self.execute_with_mocks(
+                    Path(temp), report_write_side_effect=[OSError("disk full"), None])
+
+        self.assertEqual(
+            [call.args[0] for call in self.last_qmp.hmp.call_args_list],
+            [f"savevm {temple.SNAPSHOT}", f"loadvm {temple.SNAPSHOT}"],
+        )
+
+    def test_snippet_and_completion_marker_are_injected_before_one_enter(self):
+        with tempfile.TemporaryDirectory() as temp:
+            _, qmp, _ = self.execute_with_mocks(Path(temp))
+
+        injected = [call.args[0] for call in qmp.text.call_args_list]
+        self.assertEqual(len(injected), 2)
+        self.assertTrue(injected[0].startswith("I64 answer=40+2;;"))
+        self.assertIn("temple_done", injected[0])
+        self.assertEqual(injected[0].count("\n"), 1)
+        self.assertIn("temple_alive", injected[1])
+        self.assertLess(len(injected[1]), 160)
+        self.assertEqual(injected[1].count("\n"), 1)
 
 
 class TransactionReportTests(unittest.TestCase):
